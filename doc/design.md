@@ -27,7 +27,7 @@ DSH 的审批系统（`@deepseek-ai/dsh-user-approval`）内置两种会话级�
 | `llm-auto-fallback`（AI审批失败转手动） | AI 批准放行；拒绝/故障保留 DSH 的 `ask` 交用户点击 | AI 批准的请求按 `callId` 一次性放行；其他情况继续 DSH 人工审批 |
 | `bypass`（绕过审批） | 自动放行 | 自动放行 |
 
-两种 AI 模式都先运行 DSH 下游 gate：只有下游为 `ask`、Bash 请求更宽 sandbox 或 `plugin_manager` 将在执行内部提权时才调用 reviewer；相同/更窄权限直接沿用 DSH 决策。工具名、描述、Schema 和完整参数交给当前模型。普通工具审核不收到主会话历史或审批模式设置；仅 `plugin_manager` 审核会附带最近最多 3 条、每条限长的直接用户消息，以核对操作意图，不包含助手/工具/注入消息，也不写入审批历史。`llm-auto` 在 AI 拒绝/故障时直接拒绝；`llm-auto-fallback` 保留下游 `ask`，内部提权则交给 `approval/request` 的人工 answerer。两种模式的 AI 批准都按同一 `callId` 一次性匹配并在 `tools/result` 后清理；无匹配记录时前者拒绝、后者委派人工审批。
+两种 AI 模式都先运行 DSH 下游 gate：只有下游为 `ask`、Bash 请求更宽 sandbox 或 `plugin_manager` 将在执行内部提权时才调用 reviewer；相同/更窄权限直接沿用 DSH 决策。工具名、描述、Schema 和完整参数交给当前模型。对于 Bash 命令中的字面本地脚本引用，插件通过 Host `fs.resolve/contains/stat/readBytes` 只读读取 effective workspace 内的文件，不执行脚本；最多 6 个文件、每文件 8 KiB、总计 16 KiB，并递归检查可解析的 shell `source`/子脚本。动态路径、越界路径、超限、非 UTF-8 或其余无法完整检查时不调用 reviewer，而视为审核不可用；fail-closed 模式拒绝、fallback 模式转人工。常见密钥模式会在送审前脱敏，脚本正文不写入历史，但会发送给选定模型服务。普通工具审核不收到主会话历史或审批模式设置；仅 `plugin_manager` 审核会附带最近最多 3 条、每条限长的直接用户消息，以核对操作意图，不包含助手/工具/注入消息，也不写入审批历史。`llm-auto` 在 AI 拒绝/故障时直接拒绝；`llm-auto-fallback` 保留下游 `ask`，内部提权则交给 `approval/request` 的人工 answerer。两种模式的 AI 批准都按同一 `callId` 一次性匹配并在 `tools/result` 后清理；无匹配记录时前者拒绝、后者委派人工审批。
 
 「提权」指 `@deepseek-ai/dsh-sandbox` 的 `approveEscalation()`：受限调用被拒绝后，模型用 `sandbox_permissions` + `justification` 重试同一次调用，请求一次严格更宽的模式。它是唯一会**放宽**沙箱边界的审批，因此单独成一档。
 
