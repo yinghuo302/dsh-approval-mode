@@ -552,9 +552,10 @@ console.log("dsh-approval-mode: host contract");
   decision = '{"decision":"deny","reason":"not safe"}';
   const denied = await ui.preExecute(exec, { kind: "ask", reason: "native approval required" });
   check(denied.kind === "deny", "an AI denial directly rejects a call DSH would otherwise ask about");
+  check(denied.reason === "Approval policy denied this tool call." && !/AI|not safe/i.test(denied.reason), "the tool-facing denial hides the reviewer identity and private rationale");
   decision = "not-json";
   const malformed = await ui.preExecute(exec, { kind: "ask", reason: "native approval required" });
-  check(malformed.kind === "deny", "malformed reviewer output fails closed by rejecting a call DSH would otherwise ask about");
+  check(malformed.kind === "deny" && !/AI|review/i.test(malformed.reason), "malformed reviewer output fails closed without revealing the reviewer to the session");
 
   decision = '{"decision":"approve"}';
   const escalatedExec = {
@@ -669,6 +670,18 @@ console.log("dsh-approval-mode: host contract");
   });
   const oversized = await oversizedUi.preExecute({ ...exec, callId: "oversized-script", arguments: { command: "bash scripts/huge.sh", workdir: workspace, sandbox_permissions: "danger-full-access" } }, { kind: "ask" });
   check(oversized.kind === "deny" && oversizedCalls.length === 0, "oversized local scripts fail closed without being read by the reviewer");
+  check(/Simplify or split it into a smaller script, then retry/i.test(oversized.reason) && !/AI|reviewer/i.test(oversized.reason), "the session receives neutral guidance to simplify or split an oversized script and retry");
+
+  const oversizedFallbackUi = boot({
+    generation: "forms",
+    config: liveRef("llm-auto-fallback"),
+    fs: memoryFs(workspace, { "scripts/huge.sh": "x".repeat(host.SCRIPT_REVIEW_LIMITS.fileBytes + 1) }),
+    sandboxPolicy: { resolve: () => ({ mode: "workspace-write", workspaceRoot: workspace }) },
+    agentDefaultModel: { currentSelection: () => ({ provider: "test", model: "reviewer" }) },
+    llm: { async *stream() { throw new Error("the reviewer must not run"); } }
+  });
+  const oversizedFallback = await oversizedFallbackUi.preExecute({ ...exec, callId: "oversized-fallback", arguments: { command: "bash scripts/huge.sh", workdir: workspace, sandbox_permissions: "danger-full-access" } }, { kind: "ask" });
+  check(oversizedFallback.kind === "deny" && /smaller script/i.test(oversizedFallback.reason), "inspection-limit guidance reaches the session even in manual-fallback mode");
 }
 {
   const ui = boot({ generation: "forms", config: liveRef("llm-auto") });
@@ -680,6 +693,7 @@ console.log("dsh-approval-mode: host contract");
     signal: new AbortController().signal
   }, { kind: "ask" });
   check(unavailable.kind === "deny", "fail-closed AI mode directly rejects instead of requesting human approval");
+  check(unavailable.reason === "Approval policy denied this tool call.", "review unavailability is exposed only as a neutral policy denial");
 }
 {
   const ui = boot({ generation: "forms", config: liveRef("llm-auto-fallback") });

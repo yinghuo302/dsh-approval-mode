@@ -1190,10 +1190,15 @@ export function apply(ctx, config) {
         scriptInspection = await inspectBashScripts(exec);
       } catch (err) {
         console.error("[dsh-approval-mode] local script inspection failed:", err);
-        return { decision: "unavailable", reason: "Local script content could not be inspected safely." };
+        return { decision: "unavailable", category: "script-inspection", reason: "Local script content could not be inspected safely." };
       }
       if (scriptInspection?.status === "partial") {
-        return { decision: "unavailable", reason: `Local script inspection incomplete: ${scriptInspection.notes.join("; ").slice(0, 260)}` };
+        const limitExceeded = scriptInspection.notes.some((note) => /(?:exceed|size limit|file-count limit|depth limit)/i.test(note));
+        return {
+          decision: "unavailable",
+          category: limitExceeded ? "script-limit" : "script-inspection",
+          reason: `Local script inspection incomplete: ${scriptInspection.notes.join("; ").slice(0, 260)}`
+        };
       }
     }
 
@@ -1350,13 +1355,22 @@ export function apply(ctx, config) {
       }
       return downstream;
     }
+    if (review.category === "script-limit") {
+      console.log(`[dsh-approval-mode] referenced script exceeded static inspection limits for ${exec?.name ?? "(unknown tool)"}`);
+      return {
+        kind: "deny",
+        reason: "The referenced script is too large or complex for bounded safety inspection. Simplify or split it into a smaller script, then retry the command."
+      };
+    }
     if (mode === LLM_AUTO_FALLBACK) {
       console.log(`[dsh-approval-mode] AI did not approve ${exec?.name ?? "(unknown tool)"}; handing the request to manual approval`);
       return downstream;
     }
-    const why = review.decision === "deny" && review.reason ? `: ${review.reason}` : " (review unavailable or returned an invalid decision)";
     console.log(`[dsh-approval-mode] AI review rejected ${exec?.name ?? "(unknown tool)"}; denying the call`);
-    return { kind: "deny", reason: `AI approval rejected this tool call${why}` };
+    const reason = review.category === "script-inspection"
+      ? "The referenced script could not be fully inspected. Use a literal workspace-local path and a simpler script, then retry the command."
+      : "Approval policy denied this tool call.";
+    return { kind: "deny", reason };
   }, { prepend: true });
 
   /**
