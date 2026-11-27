@@ -643,7 +643,11 @@ console.log("dsh-approval-mode: host contract");
     reviewerProvider: liveRef("approval-provider"),
     reviewerModel: liveRef("approval-model"),
     agentDefaultModel: { currentSelection: () => ({ provider: "default-provider", model: "default-model" }) },
-    llm: { async *stream(options) { configuredCalls.push(options); yield { type: "text-delta", index: 0, text: '{"decision":"approve"}' }; yield { type: "finish", reason: { kind: "stop" } }; } }
+    llm: {
+      listProviders: () => [{ id: "approval-provider" }, { id: "default-provider" }],
+      async listModels(provider) { return [{ provider, id: provider === "approval-provider" ? "approval-model" : "default-model" }]; },
+      async *stream(options) { configuredCalls.push(options); yield { type: "text-delta", index: 0, text: '{"decision":"approve"}' }; yield { type: "finish", reason: { kind: "stop" } }; }
+    }
   });
   const exec = { callId: "configured-reviewer", agent: { id: "s" }, name: "bash", arguments: { command: "true" }, signal: new AbortController().signal };
   check((await ui.preExecute(exec, { kind: "ask" })).kind === "allow", "the explicitly configured reviewer can approve a call");
@@ -658,11 +662,100 @@ console.log("dsh-approval-mode: host contract");
     config: liveRef("llm-auto"),
     reviewerModel: liveRef("approval-model-only"),
     agentDefaultModel: { currentSelection: () => ({ provider: "default-provider", model: "default-model" }) },
-    llm: { async *stream(options) { calls.push(options); yield { type: "text-delta", index: 0, text: '{"decision":"approve"}' }; yield { type: "finish", reason: { kind: "stop" } }; } }
+    llm: {
+      listProviders: () => [{ id: "default-provider" }],
+      async listModels(provider) { return [{ provider, id: "approval-model-only" }]; },
+      async *stream(options) { calls.push(options); yield { type: "text-delta", index: 0, text: '{"decision":"approve"}' }; yield { type: "finish", reason: { kind: "stop" } }; }
+    }
   });
   const exec = { callId: "partial-reviewer", agent: { id: "s" }, name: "bash", arguments: { command: "true" }, signal: new AbortController().signal };
   await ui.preExecute(exec, { kind: "ask" });
   check(calls[0]?.provider === "default-provider" && calls[0]?.model === "approval-model-only", "an unspecified reviewer field falls back to the corresponding default-model field");
+}
+{
+  const calls = [];
+  const ui = boot({
+    generation: "forms",
+    config: liveRef("llm-auto"),
+    reviewerProvider: liveRef("missing-provider"),
+    reviewerModel: liveRef("missing-model"),
+    agentDefaultModel: { currentSelection: () => ({ provider: "default-provider", model: "default-model" }) },
+    llm: {
+      listProviders: () => [{ id: "default-provider" }],
+      async listModels() { throw new Error("must not query an unregistered provider"); },
+      async *stream(options) { calls.push(options); yield { type: "text-delta", index: 0, text: '{"decision":"approve"}' }; yield { type: "finish", reason: { kind: "stop" } }; }
+    }
+  });
+  const exec = { callId: "invalid-reviewer-provider", agent: { id: "s" }, name: "bash", arguments: { command: "true" }, signal: new AbortController().signal };
+  check((await ui.preExecute(exec, { kind: "ask" })).kind === "allow", "an unregistered reviewer provider falls back to the default model");
+  check(calls.length === 1 && calls[0]?.provider === "default-provider" && calls[0]?.model === "default-model", "invalid provider fallback uses the complete default route");
+  const history = await ui.request({ url: host.AI_HISTORY_ROUTE_PATH + "?session=s" });
+  check(history.body.entries[0]?.model?.configured === false && history.body.entries[0]?.model?.provider === "default-provider", "history records the fallback model actually used for approval");
+}
+{
+  const calls = [];
+  const ui = boot({
+    generation: "forms",
+    config: liveRef("llm-auto"),
+    reviewerProvider: liveRef("approval-provider"),
+    reviewerModel: liveRef("missing-model"),
+    agentDefaultModel: { currentSelection: () => ({ provider: "default-provider", model: "default-model" }) },
+    llm: {
+      listProviders: () => [{ id: "approval-provider" }, { id: "default-provider" }],
+      async listModels(provider) { return [{ provider, id: provider === "approval-provider" ? "known-model" : "default-model" }]; },
+      async *stream(options) { calls.push(options); yield { type: "text-delta", index: 0, text: '{"decision":"approve"}' }; yield { type: "finish", reason: { kind: "stop" } }; }
+    }
+  });
+  const exec = { callId: "valid-unlisted-reviewer-model", agent: { id: "s" }, name: "bash", arguments: { command: "true" }, signal: new AbortController().signal };
+  await ui.preExecute(exec, { kind: "ask" });
+  check(calls.length === 1 && calls[0]?.provider === "approval-provider" && calls[0]?.model === "missing-model", "an unlisted model ID is attempted because provider catalogs are advisory");
+}
+{
+  const calls = [];
+  const ui = boot({
+    generation: "forms",
+    config: liveRef("llm-auto"),
+    reviewerProvider: liveRef("uncatalogued-provider"),
+    reviewerModel: liveRef("missing-upstream-model"),
+    agentDefaultModel: { currentSelection: () => ({ provider: "default-provider", model: "default-model" }) },
+    llm: {
+      listProviders: () => [{ id: "uncatalogued-provider" }, { id: "default-provider" }],
+      async *stream(options) {
+        calls.push(options);
+        if (options.provider === "uncatalogued-provider") {
+          yield { type: "finish", reason: { kind: "error", failure: { code: "INVALID_REQUEST", status: 400, message: "model not found" } } };
+          return;
+        }
+        yield { type: "text-delta", index: 0, text: '{"decision":"approve"}' };
+        yield { type: "finish", reason: { kind: "stop" } };
+      }
+    }
+  });
+  const exec = { callId: "invalid-upstream-model", agent: { id: "s" }, name: "bash", arguments: { command: "true" }, signal: new AbortController().signal };
+  check((await ui.preExecute(exec, { kind: "ask" })).kind === "allow", "an upstream-invalid reviewer model retries with the current default model");
+  check(calls.map((call) => call.provider).join(",") === "uncatalogued-provider,default-provider", "route errors trigger exactly one retry on the default provider");
+}
+{
+  const calls = [];
+  const ui = boot({
+    generation: "forms",
+    config: liveRef("llm-auto"),
+    reviewerProvider: liveRef("provider-with-missing-model"),
+    reviewerModel: liveRef("gone-model"),
+    agentDefaultModel: { currentSelection: () => ({ provider: "default-provider", model: "default-model" }) },
+    llm: {
+      listProviders: () => [{ id: "provider-with-missing-model" }, { id: "default-provider" }],
+      async *stream(options) {
+        calls.push(options);
+        if (options.provider === "provider-with-missing-model") throw Object.assign(new Error("unknown model"), { code: "MODEL_NOT_FOUND" });
+        yield { type: "text-delta", index: 0, text: '{"decision":"approve"}' };
+        yield { type: "finish", reason: { kind: "stop" } };
+      }
+    }
+  });
+  const exec = { callId: "thrown-invalid-reviewer-model", agent: { id: "s" }, name: "bash", arguments: { command: "true" }, signal: new AbortController().signal };
+  check((await ui.preExecute(exec, { kind: "ask" })).kind === "allow", "a thrown invalid-model error retries the default reviewer");
+  check(calls.map((call) => call.provider).join(",") === "provider-with-missing-model,default-provider", "thrown invalid-model errors make only one default-route retry");
 }
 {
   const workspace = "/workspace/script-review";

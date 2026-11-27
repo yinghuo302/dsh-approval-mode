@@ -962,18 +962,54 @@ export function apply(ctx, config) {
     return { provider, model };
   }
 
-  function reviewerSelection() {
+  function defaultReviewerSelection() {
     const selector = ctx.get("agentDefaultModel");
-    let fallback = null;
+    let current = null;
     try {
-      fallback = typeof selector?.currentSelection === "function" ? selector.currentSelection() : null;
+      current = typeof selector?.currentSelection === "function" ? selector.currentSelection() : null;
     } catch (err) {
       console.error("[dsh-approval-mode] reading the default model selection failed:", err);
     }
+    return typeof current?.provider === "string" && current.provider && typeof current?.model === "string" && current.model
+      ? { provider: current.provider, model: current.model, configured: false }
+      : null;
+  }
+
+  function reviewerSelection() {
+    const fallback = defaultReviewerSelection();
     const override = readReviewerOverride();
-    const provider = override.provider || (typeof fallback?.provider === "string" ? fallback.provider : "");
-    const model = override.model || (typeof fallback?.model === "string" ? fallback.model : "");
-    return provider && model ? { provider, model, configured: !!(override.provider || override.model) } : null;
+    const provider = override.provider || fallback?.provider || "";
+    const model = override.model || fallback?.model || "";
+    const primary = provider && model ? { provider, model, configured: !!(override.provider || override.model) } : null;
+    return { primary, fallback };
+  }
+
+  function isInvalidReviewerRouteError(error) {
+    const failure = error?.failure ?? error;
+    const code = typeof failure?.code === "string" ? failure.code.toUpperCase() : "";
+    if (["NO_ADAPTER", "UNKNOWN_PROVIDER", "MODEL_NOT_FOUND", "UNKNOWN_MODEL", "INVALID_MODEL", "INVALID_MODEL_ID"].includes(code)) return true;
+    const status = Number.isInteger(failure?.status) ? failure.status : Number.isInteger(error?.status) ? error.status : undefined;
+    return status === 400 || status === 404;
+  }
+
+  function resolveReviewerRoute(llm, selections) {
+    const { primary, fallback } = selections;
+    if (!primary || !primary.configured || !fallback || (primary.provider === fallback.provider && primary.model === fallback.model)) return primary;
+    if (typeof llm.listProviders === "function") {
+      try {
+        const providers = llm.listProviders();
+        if (Array.isArray(providers) && !providers.some((provider) => provider?.id === primary.provider)) {
+          console.warn("[dsh-approval-mode] configured reviewer provider is not registered; using the default model");
+          return fallback;
+        }
+      } catch (err) {
+        console.warn("[dsh-approval-mode] reviewer provider validation failed; trying the configured model:", err);
+      }
+    }
+    // The model catalog is advisory: an unlisted id can still be a valid route.
+    // The exact configured call below is authoritative; known invalid-route
+    // errors trigger one retry on the current default model.
+    return primary;
   }
 
   /**
@@ -1074,7 +1110,7 @@ export function apply(ctx, config) {
   }
 
   function recordAiReview(exec, sessionId, review, trigger) {
-    const model = reviewerSelection();
+    const model = review?.reviewer ?? reviewerSelection().primary;
     return appendAiHistory({
       kind: "review",
       decision: review.decision === "approve" ? "approved" : review.decision === "deny" ? "denied" : "unavailable",
@@ -1224,11 +1260,12 @@ export function apply(ctx, config) {
   console.log(`[dsh-approval-mode] loaded: default mode = ${readDefault()}`);
 
   /** Ask the current default model to review the complete tool call. */
-  async function reviewToolExecution(exec) {
+  async function reviewToolExecution(exec, forcedReviewerRoute = null) {
     const llm = ctx.get("llm");
     if (!llm || typeof llm.stream !== "function") return { decision: "unavailable" };
-    const selected = reviewerSelection();
-    if (!selected) return { decision: "unavailable" };
+    const selections = reviewerSelection();
+    if (!forcedReviewerRoute && !selections.primary) return { decision: "unavailable" };
+    let selected = forcedReviewerRoute ?? selections.primary;
 
     let scriptInspection = null;
     if (exec?.name === "bash") {
@@ -1279,6 +1316,9 @@ export function apply(ctx, config) {
       ? AbortSignal.any([exec.signal, controller.signal])
       : controller.signal;
     try {
+      if (!forcedReviewerRoute) selected = resolveReviewerRoute(llm, selections);
+      if (!selected) return { decision: "unavailable" };
+      const withReviewer = (result) => ({ ...result, reviewer: selected });
       const textByBlock = new Map();
       let finished = false;
       for await (const chunk of llm.stream({
@@ -1290,34 +1330,45 @@ export function apply(ctx, config) {
         maxTokens: 96,
         signal
       })) {
-        if (finished) return { decision: "unavailable" };
+        if (finished) return withReviewer({ decision: "unavailable" });
         if (chunk.type === "text-delta") {
           textByBlock.set(chunk.index, (textByBlock.get(chunk.index) ?? "") + chunk.text);
         } else if (chunk.type === "block-end" && chunk.block?.type === "text" && !textByBlock.has(chunk.index)) {
           textByBlock.set(chunk.index, chunk.block.text);
         } else if (chunk.type === "finish") {
           finished = true;
-          if (chunk.reason.kind !== "stop") return { decision: "unavailable" };
+          if (chunk.reason.kind === "error" && isInvalidReviewerRouteError(chunk.reason.failure)) {
+            if (!forcedReviewerRoute && selected.configured && selections.fallback && (selected.provider !== selections.fallback.provider || selected.model !== selections.fallback.model)) {
+              console.warn("[dsh-approval-mode] configured reviewer route was rejected; retrying with the default model");
+              return reviewToolExecution(exec, selections.fallback);
+            }
+            return { decision: "unavailable", reviewer: selected };
+          }
+          if (chunk.reason.kind !== "stop") return { decision: "unavailable", reviewer: selected };
         }
       }
-      if (!finished) return { decision: "unavailable" };
+      if (!finished) return withReviewer({ decision: "unavailable" });
       const output = [...textByBlock.entries()].sort(([left], [right]) => left - right).map(([, text]) => text).join("").trim();
       const normalized = output.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
       let parsed;
       try {
         parsed = JSON.parse(normalized);
       } catch {
-        return { decision: "unavailable" };
+        return withReviewer({ decision: "unavailable" });
       }
-      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { decision: "unavailable" };
-      if (parsed.decision === "approve" && Object.keys(parsed).length === 1) return { decision: "approve" };
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return withReviewer({ decision: "unavailable" });
+      if (parsed.decision === "approve" && Object.keys(parsed).length === 1) return withReviewer({ decision: "approve" });
       if (parsed.decision === "deny" && Object.keys(parsed).every((key) => key === "decision" || key === "reason")) {
-        return { decision: "deny", reason: typeof parsed.reason === "string" ? parsed.reason.slice(0, 300) : undefined };
+        return withReviewer({ decision: "deny", reason: typeof parsed.reason === "string" ? parsed.reason.slice(0, 300) : undefined });
       }
-      return { decision: "unavailable" };
+      return withReviewer({ decision: "unavailable" });
     } catch (err) {
+      if (!forcedReviewerRoute && selected?.configured && selections.fallback && (selected.provider !== selections.fallback.provider || selected.model !== selections.fallback.model) && isInvalidReviewerRouteError(err)) {
+        console.warn("[dsh-approval-mode] configured reviewer route failed validation; retrying with the default model");
+        return reviewToolExecution(exec, selections.fallback);
+      }
       console.error("[dsh-approval-mode] AI review failed; handing request to user:", err);
-      return { decision: "unavailable" };
+      return { decision: "unavailable", reviewer: selected };
     } finally {
       clearTimeout(timer);
     }
