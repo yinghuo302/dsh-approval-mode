@@ -27,7 +27,7 @@ DSH 的审批系统（`@deepseek-ai/dsh-user-approval`）内置两种会话级�
 | `llm-auto-fallback`（AI审批失败转手动） | AI 批准放行；拒绝/故障保留 DSH 的 `ask` 交用户点击 | AI 批准的请求按 `callId` 一次性放行；其他情况继续 DSH 人工审批 |
 | `bypass`（绕过审批） | 自动放行 | 自动放行 |
 
-两种 AI 模式都先运行 DSH 下游 gate：只有下游为 `ask`、Bash 请求更宽 sandbox 或 `plugin_manager` 将在执行内部提权时才调用 reviewer；相同/更窄权限直接沿用 DSH 决策。工具名、描述、Schema 和完整参数交给当前模型。对于 Bash 命令中的字面本地脚本引用，插件通过 Host `fs.resolve/contains/stat/readBytes` 只读读取 effective workspace 内的文件，不执行脚本；最多 6 个文件、每文件 8 KiB、总计 16 KiB，并递归检查可解析的 shell `source`/子脚本。动态路径、越界路径、非 UTF-8 或其余无法完整检查时不调用 reviewer，而视为审核不可用；fail-closed 模式拒绝、fallback 模式转人工。超出大小/数量/深度限制是确定性修复条件，两种模式都直接向原会话返回中性的“简化或拆分脚本后重试”建议。工具结果不披露 AI reviewer 身份或模型拒绝理由，详情只进历史和 Host 日志。常见密钥模式会在送审前脱敏，脚本正文不写入历史，但会发送给选定模型服务。普通工具审核不收到主会话历史或审批模式设置；仅 `plugin_manager` 审核会附带最近最多 3 条、每条限长的直接用户消息，以核对操作意图，不包含助手/工具/注入消息，也不写入审批历史。`llm-auto` 在 AI 拒绝/故障时直接拒绝；`llm-auto-fallback` 保留下游 `ask`，内部提权则交给 `approval/request` 的人工 answerer。两种模式的 AI 批准都按同一 `callId` 一次性匹配并在 `tools/result` 后清理；无匹配记录时前者拒绝、后者委派人工审批。
+两种 AI 模式都先运行 DSH 下游 gate：只有下游为 `ask`、Bash 请求更宽 sandbox 或 `plugin_manager` 将在执行内部提权时才调用 reviewer；相同/更窄权限直接沿用 DSH 决策。工具名、描述、Schema 和完整参数交给审批模型。审批路由由 `Config.reviewerProvider` / `Config.reviewerModel` 指定；任一空字段分别从 `agentDefaultModel.currentSelection()` 补齐。对于 Bash 命令中的字面本地脚本引用，插件通过 Host `fs.resolve/contains/stat/readBytes` 只读读取 effective workspace 内的文件，不执行脚本；最多 6 个文件、每文件 8 KiB、总计 16 KiB，并递归检查可解析的 shell `source`/子脚本。动态路径、越界路径、非 UTF-8 或其余无法完整检查时不调用 reviewer，而视为审核不可用；fail-closed 模式拒绝、fallback 模式转人工。超出大小/数量/深度限制是确定性修复条件，两种模式都直接向原会话返回中性的“简化或拆分脚本后重试”建议。工具结果不披露 AI reviewer 身份或模型拒绝理由，详情只进历史和 Host 日志。常见密钥模式会在送审前脱敏，脚本正文不写入历史，但会发送给选定模型服务。普通工具审核不收到主会话历史或审批模式设置；仅 `plugin_manager` 审核会附带最近最多 3 条、每条限长的直接用户消息，以核对操作意图，不包含助手/工具/注入消息，也不写入审批历史。`llm-auto` 在 AI 拒绝/故障时直接拒绝；`llm-auto-fallback` 保留下游 `ask`，内部提权则交给 `approval/request` 的人工 answerer。两种模式的 AI 批准都按同一 `callId` 一次性匹配并在 `tools/result` 后清理；无匹配记录时前者拒绝、后者委派人工审批。
 
 「提权」指 `@deepseek-ai/dsh-sandbox` 的 `approveEscalation()`：受限调用被拒绝后，模型用 `sandbox_permissions` + `justification` 重试同一次调用，请求一次严格更宽的模式。它是唯一会**放宽**沙箱边界的审批，因此单独成一档。
 
@@ -39,9 +39,9 @@ DSH 的审批系统（`@deepseek-ai/dsh-user-approval`）内置两种会话级�
 ┌────────────────────────────────────────────────────────────┐
 │ DSH Host                                                   │
 │ index.js                                                   │
-│ ├─ 默认模式 = 插件 Config.defaultMode（.volatile() 实时）   │
-│ │    0.1.7+（含 0.2.0）：宿主按 Config schema 渲染配置表单，│
-│ │            写入后就地更新引用（不重挂插件）                │
+│ ├─ Config.defaultMode / reviewerProvider / reviewerModel     │
+│ │    三项均 .volatile()；宿主渲染表单并就地更新引用          │
+│ │    reviewer 空字段分别继承当前默认 provider/model          │
 │ │    <=0.1.6：走遗留 settings 命名空间 "approval-mode"      │
 │ │    （该服务仍有 register 时注册并读写；遗留 mode 仍可读）  │
 │ ├─ 按会话模式 = $DSH_HOME/approval-mode/sessions.json       │
@@ -165,11 +165,12 @@ reason: `escalate sandbox to ${mode}: ${justification}`
 
 ### 3.3 状态模型
 
-两个值，**各存各的地方**，因为它们随宿主换代的方式完全不同：
+配置值与运行时会话值分开存放：
 
 | 值 | 存储 | 谁写 | 0.1.7+ | <=0.1.6 |
 | --- | --- | --- | --- | --- |
 | **默认模式** | 插件 `Config.defaultMode`（`.volatile()`）；旧宿主是 settings 命名空间 `approval-mode` | 宿主配置表单（0.1.7+）／插件页卡片（<=0.1.6） | profile patch，由宿主写入后就地更新引用 | settings.yaml |
+| **审批模型** | `Config.reviewerProvider` / `Config.reviewerModel`（`.volatile()`，空值分别继承默认路由） | 宿主配置表单 / profile patch | 就地更新引用 | settings.yaml |
 | **按会话模式 / 最近使用模式** | `$DSH_HOME/approval-mode/sessions.json`（v2；兼容 v1 与裸 map） | 工具栏按钮；设置默认值同步更新最近使用模式 | 同一份文件 | 同一份文件（首次迁移旧 `sessions`） |
 
 **为什么按会话模式不进 Config**：0.1.7+ 的 settings 服务只能编辑**插件 Config**，而那是

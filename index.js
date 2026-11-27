@@ -110,8 +110,10 @@ export const MODES = [ASK, BYPASS_EXCEPT_ESCALATION, LLM_AUTO, LLM_AUTO_FALLBACK
 /** Mode every unresolved read falls back to. */
 export const DEFAULT_MODE = ASK;
 
-/** Field name of the default mode inside the plugin's own configuration. */
+/** Field names inside the plugin's own configuration. */
 export const DEFAULT_MODE_FIELD = "defaultMode";
+export const REVIEWER_PROVIDER_FIELD = "reviewerProvider";
+export const REVIEWER_MODEL_FIELD = "reviewerModel";
 
 /**
  * Legacy namespace schema (DSH <= 0.1.6).
@@ -127,11 +129,16 @@ export const DEFAULT_MODE_FIELD = "defaultMode";
 export const MODE_SCHEMA = z.object({
   mode: z.union(MODES),
   defaultMode: z.union(MODES),
+  reviewerProvider: z.string().default(""),
+  reviewerModel: z.string().default(""),
   sessions: z.dict(z.union(MODES)).default({})
 });
 
-/** The default mode as a plain config field, before it is made live. */
+/** Plain config fields before the loader makes them live. */
 const defaultModeField = z.union(MODES).default(DEFAULT_MODE);
+const reviewerProviderField = z.string().default("");
+const reviewerModelField = z.string().default("");
+const liveField = (field) => typeof field.volatile === "function" ? field.volatile() : field;
 
 /**
  * The plugin's own configuration (DSH 0.1.7+).
@@ -144,7 +151,9 @@ const defaultModeField = z.union(MODES).default(DEFAULT_MODE);
  * legacy namespace below is the live source there either way.
  */
 export const Config = z.object({
-  [DEFAULT_MODE_FIELD]: typeof defaultModeField.volatile === "function" ? defaultModeField.volatile() : defaultModeField
+  [DEFAULT_MODE_FIELD]: liveField(defaultModeField),
+  [REVIEWER_PROVIDER_FIELD]: liveField(reviewerProviderField),
+  [REVIEWER_MODEL_FIELD]: liveField(reviewerModelField)
 });
 
 /** Control route path served by this plugin. */
@@ -847,8 +856,16 @@ export function apply(ctx, config) {
   const liveDefault = initial[DEFAULT_MODE_FIELD] !== null && typeof initial[DEFAULT_MODE_FIELD] === "object" && typeof initial[DEFAULT_MODE_FIELD].get === "function"
     ? initial[DEFAULT_MODE_FIELD]
     : null;
-  /** A config value that arrived as plain data (no volatile projection). */
+  /** Config values that arrived either as live references or plain data. */
   const declaredDefault = MODES.includes(initial[DEFAULT_MODE_FIELD]) ? initial[DEFAULT_MODE_FIELD] : undefined;
+  const liveReviewerProvider = initial[REVIEWER_PROVIDER_FIELD] !== null && typeof initial[REVIEWER_PROVIDER_FIELD] === "object" && typeof initial[REVIEWER_PROVIDER_FIELD].get === "function"
+    ? initial[REVIEWER_PROVIDER_FIELD]
+    : null;
+  const liveReviewerModel = initial[REVIEWER_MODEL_FIELD] !== null && typeof initial[REVIEWER_MODEL_FIELD] === "object" && typeof initial[REVIEWER_MODEL_FIELD].get === "function"
+    ? initial[REVIEWER_MODEL_FIELD]
+    : null;
+  const declaredReviewerProvider = typeof initial[REVIEWER_PROVIDER_FIELD] === "string" ? initial[REVIEWER_PROVIDER_FIELD].trim() : "";
+  const declaredReviewerModel = typeof initial[REVIEWER_MODEL_FIELD] === "string" ? initial[REVIEWER_MODEL_FIELD].trim() : "";
 
   /** The settings service of DSH <= 0.1.6 (namespace document). */
   let legacySettings = null;
@@ -923,6 +940,40 @@ export function apply(ctx, config) {
       return MODES.includes(value) ? value : DEFAULT_MODE;
     }
     return declaredDefault ?? DEFAULT_MODE;
+  }
+
+  function readReviewerOverride() {
+    let provider = "";
+    let model = "";
+    if (legacySettings !== null) {
+      try {
+        const stored = legacySettings.get(NS);
+        provider = typeof stored?.reviewerProvider === "string" ? stored.reviewerProvider.trim() : "";
+        model = typeof stored?.reviewerModel === "string" ? stored.reviewerModel.trim() : "";
+      } catch (err) {
+        console.error("[dsh-approval-mode] reading the legacy reviewer model failed:", err);
+      }
+    } else {
+      const liveProvider = liveReviewerProvider?.get();
+      const liveModel = liveReviewerModel?.get();
+      provider = typeof liveProvider === "string" ? liveProvider.trim() : declaredReviewerProvider;
+      model = typeof liveModel === "string" ? liveModel.trim() : declaredReviewerModel;
+    }
+    return { provider, model };
+  }
+
+  function reviewerSelection() {
+    const selector = ctx.get("agentDefaultModel");
+    let fallback = null;
+    try {
+      fallback = typeof selector?.currentSelection === "function" ? selector.currentSelection() : null;
+    } catch (err) {
+      console.error("[dsh-approval-mode] reading the default model selection failed:", err);
+    }
+    const override = readReviewerOverride();
+    const provider = override.provider || (typeof fallback?.provider === "string" ? fallback.provider : "");
+    const model = override.model || (typeof fallback?.model === "string" ? fallback.model : "");
+    return provider && model ? { provider, model, configured: !!(override.provider || override.model) } : null;
   }
 
   /**
@@ -1023,11 +1074,7 @@ export function apply(ctx, config) {
   }
 
   function recordAiReview(exec, sessionId, review, trigger) {
-    const selector = ctx.get("agentDefaultModel");
-    let model = null;
-    try {
-      model = typeof selector?.currentSelection === "function" ? selector.currentSelection() : null;
-    } catch { /* reviewer status is more important than optional model metadata */ }
+    const model = reviewerSelection();
     return appendAiHistory({
       kind: "review",
       decision: review.decision === "approve" ? "approved" : review.decision === "deny" ? "denied" : "unavailable",
@@ -1040,7 +1087,7 @@ export function apply(ctx, config) {
       requestedSandboxMode: typeof exec?.arguments?.sandbox_permissions === "string" ? exec.arguments.sandbox_permissions : null,
       effectiveSandboxMode: effectiveSandboxMode(exec),
       reviewedScripts: Array.isArray(review.reviewedScripts) ? review.reviewedScripts.map(({ path, bytes }) => ({ path, bytes })) : [],
-      model: model && typeof model === "object" ? { provider: model.provider ?? null, model: model.model ?? null } : null,
+      model: model ? { provider: model.provider, model: model.model, configured: model.configured } : null,
       reason: typeof review.reason === "string" ? review.reason : review.decision === "approve" ? "Explicit AI approval" : "AI review did not produce an approval"
     });
   }
@@ -1179,10 +1226,9 @@ export function apply(ctx, config) {
   /** Ask the current default model to review the complete tool call. */
   async function reviewToolExecution(exec) {
     const llm = ctx.get("llm");
-    const selector = ctx.get("agentDefaultModel");
-    if (!llm || typeof llm.stream !== "function" || !selector || typeof selector.currentSelection !== "function") return { decision: "unavailable" };
-    const selected = selector.currentSelection();
-    if (!selected || typeof selected.provider !== "string" || typeof selected.model !== "string") return { decision: "unavailable" };
+    if (!llm || typeof llm.stream !== "function") return { decision: "unavailable" };
+    const selected = reviewerSelection();
+    if (!selected) return { decision: "unavailable" };
 
     let scriptInspection = null;
     if (exec?.name === "bash") {

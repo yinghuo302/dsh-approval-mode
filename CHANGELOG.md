@@ -10,6 +10,17 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-25
+
+### 新增
+
+- 新增 `reviewerProvider` 与 `reviewerModel` 插件配置，可为 AI 审批指定独立 Provider/Model；任一字段留空时分别继承当前默认模型的对应字段。
+- 审批历史记录实际使用的模型路由，并标识是否使用了显式 reviewer 配置。配置字段为 volatile，设置更新无需重挂插件。
+
+### 验证
+
+- Host 测试覆盖完整指定 Provider+Model、仅指定 Model 时继承默认 Provider、配置字段默认值/volatile 属性，以及审批历史的实际模型记录。
+
 ## [0.5.2] - 2026-11-25
 
 ### 修复

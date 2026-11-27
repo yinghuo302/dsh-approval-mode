@@ -28,21 +28,19 @@ An approval mode plugin for DSH. Adds an "approval mode" button next to the perm
 - The button turns orange in either bypass mode: a hollow shield for escalations-excepted, a bolt for full bypass
 - With Full Access permission, the button is greyed out and shows "绕过审批": DSH never issues approval requests, so the mode cannot be switched
 - Approval mode is stored in plugin configuration and its session store; switching modes never injects a message into the agent's conversation
-- Settings → Plugins carries this plugin's **default approval mode** (rendered by the host from the plugin Config on DSH 0.1.7+, a standalone card under Plugin configuration on older hosts)
+- Settings → Plugins configures the default approval mode and the dedicated AI reviewer route (rendered from the plugin Config on DSH 0.1.7+).
 
 ## Configuration
 
-The approval mode is **two values**, each with its own entry point:
+| Field | Meaning |
+| --- | --- |
+| `defaultMode` | Initial mode for a new session before any last-used selection exists |
+| `reviewerProvider` | Dedicated AI-review Provider ID; empty inherits the current default model's provider |
+| `reviewerModel` | Dedicated AI-review Model ID; empty inherits the current default model's model |
 
-| Entry point | Where | Scope |
-| --- | --- | --- |
-| Approval-mode button | Composer toolbar, next to the permission selector | **The current session**: no other session is affected |
-| Default approval mode | Settings → Plugins (0.1.7+) / the plugin-configuration card (0.1.6 and older) | **The default**: sessions without a mode of their own follow it, running ones included; a session already given its own mode on the button is unaffected |
+You may override only one field; the other component is inherited independently. For example, setting only `reviewerModel` calls that model through the current default provider. Values must be exact IDs already configured and callable through DSH's `llm` service. A failed configured call follows the chosen mode: fail closed or fall back to manual approval.
 
-The toolbar button never rewrites the default, and the default only moves the sessions that have no mode of their own: change the default in Settings, wave one session through with the button.
-
-Where they live: the **default** is this plugin's own config field (stored by the host in the profile patch on DSH 0.1.7+); each **session's own mode** is kept in `$DSH_HOME/approval-mode/sessions.json` (a plugin-owned directory, written atomically).
-Both apply immediately and persist.
+The toolbar changes the current session and stores the selection as the initial mode for later new sessions; existing and resumed sessions are not overwritten. Default/reviewer settings live in the plugin Config/profile patch, while per-session and last-used modes live in `$DSH_HOME/approval-mode/sessions.json`.
 
 > [!IMPORTANT]
 > **Upgrading from DSH 0.1.6 or older to 0.1.7+**: 0.1.7 replaced the old settings store (it renames

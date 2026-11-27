@@ -79,6 +79,14 @@ function node(kind) {
   self.toJSON = () => ({ type: kind });
   return self;
 }
+function string() {
+  const self = node("string");
+  self.resolve = (value) => {
+    if (typeof value !== "string") throw new Error("expected string");
+    return value;
+  };
+  return self;
+}
 function union(list) {
   const self = node("union");
   self.resolve = (value) => {
@@ -111,7 +119,7 @@ function object(shape) {
   };
   return self;
 }
-export default { object, union, dict };
+export default { object, union, dict, string };
 `;
 
 const STUBS = new Map([
@@ -191,8 +199,9 @@ const storePathOf = (home) => path.join(home, host.SESSION_STORE_DIR, host.SESSI
  *   "forms" (0.1.7+: settings with describe/update and a live config reference),
  *   or "none" (no settings service at all).
  * @param options.section - the raw user layer a legacy settings document holds.
- * @param options.config - the resolved plugin config (a live reference for the
- *   default, or a plain value).
+ * @param options.config - the resolved default-mode config reference or value.
+ * @param options.reviewerProvider - optional live reference/plain reviewer provider.
+ * @param options.reviewerModel - optional live reference/plain reviewer model.
  * @param options.home - reuse a home (to assert persistence across a restart).
  * @param options.localePreference - the legacy locale namespace value.
  * @param options.localeEntry - the locale plugin entry's config, for the notice language.
@@ -302,7 +311,12 @@ function boot(options = {}) {
     writeFileSync(storePathOf(home), options.breakStoreValue ?? "{ not json", "utf8");
   }
 
-  host.apply(ctx, live === undefined ? undefined : { [host.DEFAULT_MODE_FIELD]: live });
+  const pluginConfig = {
+    ...(live === undefined ? {} : { [host.DEFAULT_MODE_FIELD]: live }),
+    ...(options.reviewerProvider === undefined ? {} : { [host.REVIEWER_PROVIDER_FIELD]: options.reviewerProvider }),
+    ...(options.reviewerModel === undefined ? {} : { [host.REVIEWER_MODEL_FIELD]: options.reviewerModel })
+  };
+  host.apply(ctx, Object.keys(pluginConfig).length === 0 ? undefined : pluginConfig);
 
   return {
     home,
@@ -439,9 +453,13 @@ console.log("dsh-approval-mode: host contract");
   check(host.DEFAULT_MODE === "ask", "the unresolved fallback is ask");
   check(host.inject.includes("webServer") && !host.inject.includes("settings"), "only webServer is a required service (settings is optional)");
   const field = host.Config?.shape?.[host.DEFAULT_MODE_FIELD];
+  const providerField = host.Config?.shape?.[host.REVIEWER_PROVIDER_FIELD];
+  const modelField = host.Config?.shape?.[host.REVIEWER_MODEL_FIELD];
   check(field !== undefined, "the plugin declares a Config carrying the default mode");
   check(field?.isVolatile === true, "the default mode is a live (volatile) config field");
   check(field?.fallback() === "ask", "the config field defaults to ask");
+  check(providerField?.isVolatile === true && modelField?.isVolatile === true, "reviewer provider and model are live configurable fields");
+  check(providerField?.fallback() === "" && modelField?.fallback() === "", "empty reviewer fields inherit the current default selection");
 }
 
 // 1a: history sanitization removes credentials and bounds model/tool payloads.
@@ -616,6 +634,35 @@ console.log("dsh-approval-mode: host contract");
   ui.emit("tools/result", completedExec, { isError: false });
   const expiredGrant = await ui.ask({ ...escalation("s"), toolName: "bash", callId: "call-completed" });
   check(expiredGrant.outcome === "rejected" && !expiredGrant.delegated, "tools/result clears the one-shot AI grant and unmatched escalation is rejected");
+}
+{
+  const configuredCalls = [];
+  const ui = boot({
+    generation: "forms",
+    config: liveRef("llm-auto"),
+    reviewerProvider: liveRef("approval-provider"),
+    reviewerModel: liveRef("approval-model"),
+    agentDefaultModel: { currentSelection: () => ({ provider: "default-provider", model: "default-model" }) },
+    llm: { async *stream(options) { configuredCalls.push(options); yield { type: "text-delta", index: 0, text: '{"decision":"approve"}' }; yield { type: "finish", reason: { kind: "stop" } }; } }
+  });
+  const exec = { callId: "configured-reviewer", agent: { id: "s" }, name: "bash", arguments: { command: "true" }, signal: new AbortController().signal };
+  check((await ui.preExecute(exec, { kind: "ask" })).kind === "allow", "the explicitly configured reviewer can approve a call");
+  check(configuredCalls[0]?.provider === "approval-provider" && configuredCalls[0]?.model === "approval-model", "AI approval uses the configured provider and model instead of the session default");
+  const history = await ui.request({ url: host.AI_HISTORY_ROUTE_PATH + "?session=s" });
+  check(history.body.entries[0]?.model?.provider === "approval-provider" && history.body.entries[0]?.model?.configured === true, "approval history records the configured reviewer route");
+}
+{
+  const calls = [];
+  const ui = boot({
+    generation: "forms",
+    config: liveRef("llm-auto"),
+    reviewerModel: liveRef("approval-model-only"),
+    agentDefaultModel: { currentSelection: () => ({ provider: "default-provider", model: "default-model" }) },
+    llm: { async *stream(options) { calls.push(options); yield { type: "text-delta", index: 0, text: '{"decision":"approve"}' }; yield { type: "finish", reason: { kind: "stop" } }; } }
+  });
+  const exec = { callId: "partial-reviewer", agent: { id: "s" }, name: "bash", arguments: { command: "true" }, signal: new AbortController().signal };
+  await ui.preExecute(exec, { kind: "ask" });
+  check(calls[0]?.provider === "default-provider" && calls[0]?.model === "approval-model-only", "an unspecified reviewer field falls back to the corresponding default-model field");
 }
 {
   const workspace = "/workspace/script-review";

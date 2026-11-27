@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Approval Mode",
-    "description": "Default, LLM-reviewed, or bypass approval modes beside the permission selector."
+    "description": "Approval modes beside the permission selector, with an optional dedicated AI reviewer provider and model."
   }
 }
