@@ -174,8 +174,10 @@ export const SESSION_STORE_FILE = "sessions.json";
 /** Format version of the session store document. */
 export const SESSION_STORE_VERSION = 2;
 
-/** Read-only HTTP route used by the local approval-history view. */
+/** HTTP route used by the local approval-history view. */
 export const AI_HISTORY_ROUTE_PATH = `${ROUTE_PATH}/history`;
+/** Read-only provider/model directory for the reviewer selector. */
+export const REVIEWER_MODELS_ROUTE_PATH = `${ROUTE_PATH}/models`;
 
 /** File holding the bounded, secret-redacted AI decision history. */
 export const AI_HISTORY_FILE = "ai-approval-history.json";
@@ -1659,6 +1661,35 @@ export function apply(ctx, config) {
       writeJson(200, { ok: true, mode, defaultMode: after.defaultMode, changed: true });
     }
   }), "dsh-approval-mode: control route");
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: "exact",
+    path: REVIEWER_MODELS_ROUTE_PATH,
+    handler: async (req, res) => {
+      const reply = (status, body) => {
+        res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        res.end(JSON.stringify(body));
+      };
+      if (!isLoopbackRequest(req)) return reply(403, { ok: false, error: "forbidden" });
+      if (req.method !== "GET") return reply(405, { ok: false, error: "method-not-allowed" });
+      const llm = ctx.get("llm");
+      if (!llm || typeof llm.listProviders !== "function" || typeof llm.listModels !== "function") return reply(503, { ok: false, error: "models-unavailable" });
+      try {
+        const url = new URL(req.url ?? REVIEWER_MODELS_ROUTE_PATH, "http://localhost");
+        const provider = url.searchParams.get("provider");
+        if (provider !== null && (provider.length === 0 || provider.length > 256)) return reply(400, { ok: false, error: "invalid-provider" });
+        const providers = llm.listProviders().map(({ id, name }) => ({ id, name }));
+        const selection = defaultReviewerSelection();
+        if (provider === null) return reply(200, { ok: true, providers, defaultSelection: selection && { provider: selection.provider, model: selection.model } });
+        if (!providers.some((item) => item.id === provider)) return reply(404, { ok: false, error: "unknown-provider" });
+        const models = await llm.listModels(provider);
+        return reply(200, { ok: true, provider, models: models.map(({ id, name }) => ({ id, name })) });
+      } catch (err) {
+        console.error("[dsh-approval-mode] could not load reviewer model directory:", err);
+        return reply(503, { ok: false, error: "models-unavailable" });
+      }
+    }
+  }), "dsh-approval-mode: reviewer models route");
 
   ctx.effect(() => ctx.webServer.register({
     kind: "exact",

@@ -40,7 +40,7 @@ DSH 审批模式插件。在 DSH 窗口的权限下拉框（Read Only / Workspac
 | `reviewerProvider` | AI 审批专用 Provider ID；留空则沿用当前默认模型的 Provider |
 | `reviewerModel` | AI 审批专用 Model ID；留空则沿用当前默认模型的 Model |
 
-Provider 与 Model 可以只覆盖其中一个；未填写的部分分别从当前默认模型补齐。例如只填写 `reviewerModel`，会在当前默认 Provider 下调用该模型。若 Provider 未注册，或审批调用明确因无效 Provider/Model 被拒绝（如 `NO_ADAPTER`、`MODEL_NOT_FOUND`、HTTP 400/404），插件会改用当前默认模型重试一次。模型目录是候选列表，未列出的 ID 仍会尝试；认证、限流或网络故障不会被当作 ID 无效，这些情况按所选审批模式拒绝或转人工。
+配置页面提供 Provider 和 Model 下拉列表，选项来自当前已注册的提供商和其模型目录；选择「跟随当前默认值」会继承默认字段。切换 Provider 会重置已选 Model，已保存但未列出的 ID 则保留并标注。Provider 与 Model 可以只覆盖其中一个；未填写的部分分别从当前默认模型补齐。例如只填写 `reviewerModel`，会在当前默认 Provider 下调用该模型。若 Provider 未注册，或审批调用明确因无效 Provider/Model 被拒绝（如 `NO_ADAPTER`、`MODEL_NOT_FOUND`、HTTP 400/404），插件会改用当前默认模型重试一次。模型目录是候选列表，未列出的 ID 仍会尝试；认证、限流或网络故障不会被当作 ID 无效，这些情况按所选审批模式拒绝或转人工。
 
 工具栏选择会修改当前会话，并把该值保存为后续新会话的初始模式；已有和恢复的会话不会被覆盖。默认模式及审批模型写在插件 Config/profile patch；按会话模式及最近使用模式写在 `$DSH_HOME/approval-mode/sessions.json`。
 

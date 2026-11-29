@@ -644,6 +644,24 @@ console.log("dsh-approval-mode: host contract");
   check(cleared.status === 200 && afterClear.body.total === 0 && afterClear.body.storageBytes === 0, "confirmed same-origin cleanup removes all history and reports zero bytes");
 }
 {
+  const ui = boot({
+    generation: "forms",
+    llm: {
+      listProviders: () => [{ id: "provider/a", name: "Provider A", secret: "never expose" }],
+      async listModels(provider) { return [{ provider, id: "model-1", name: "Model One", secret: "never expose" }]; }
+    },
+    agentDefaultModel: { currentSelection: () => ({ provider: "provider/a", model: "model-1" }) }
+  });
+  const directory = await ui.request({ url: host.REVIEWER_MODELS_ROUTE_PATH });
+  check(directory.status === 200 && directory.body.providers[0].id === "provider/a" && directory.body.defaultSelection.model === "model-1", "reviewer model directory returns registered providers and default selection");
+  check(!JSON.stringify(directory.body).includes("never expose"), "model directory omits extra provider metadata");
+  const models = await ui.request({ url: host.REVIEWER_MODELS_ROUTE_PATH + "?provider=provider%2Fa" });
+  check(models.status === 200 && models.body.models[0].id === "model-1" && !JSON.stringify(models.body).includes("never expose"), "model directory lists only the requested provider model identifiers and names");
+  check((await ui.request({ url: host.REVIEWER_MODELS_ROUTE_PATH + "?provider=unknown" })).status === 404, "model directory rejects unregistered providers");
+  check((await ui.request({ method: "POST", url: host.REVIEWER_MODELS_ROUTE_PATH })).status === 405, "model directory is read-only");
+  check((await ui.request({ url: host.REVIEWER_MODELS_ROUTE_PATH, host: "example.com" })).status === 403, "model directory refuses non-loopback requests");
+}
+{
   const configuredCalls = [];
   const ui = boot({
     generation: "forms",
@@ -989,7 +1007,7 @@ console.log("dsh-approval-mode: host contract");
 // 11: a host with no settings service at all.
 {
   const ui = boot({ generation: "none", config: liveRef("bypass-except-escalation") });
-  check(ui.routes.length === 2, "the control route is registered with no settings service");
+  check(ui.routes.some((route) => route.path === host.ROUTE_PATH), "the control route is registered with no settings service");
   check((await ui.ask(ordinary("s"))).outcome === "allowed-once", "the answerer works with no settings service");
   const read = await ui.request();
   check(read.status === 200 && read.body.defaultMode === "bypass-except-escalation", "the route answers from the config value");
@@ -1026,7 +1044,7 @@ console.log("dsh-approval-mode: host contract");
   check((await ui.request({ url: host.ROUTE_PATH + "?session=one" })).body.mode === "bypass-except-escalation", "writing the default leaves a session's own mode alone");
   const sameDefault = await ui.request({ method: "POST", body: JSON.stringify({ mode: "ask" }) });
   check(sameDefault.body.changed === false && ui.configUpdates.length === 1, "rewriting the same default is a no-op");
-  check(ui.routes.length === 2, "the route is registered exactly once");
+  check(ui.routes.filter((route) => route.path === host.ROUTE_PATH).length === 1, "the route is registered exactly once");
   const emptySession = await ui.request({ url: host.ROUTE_PATH + "?session=" });
   check(emptySession.body.mode === "ask" && emptySession.body.session === undefined, "an empty session parameter addresses the default");
   const poisoned = await ui.request({ url: host.ROUTE_PATH + "?session=__proto__" });
