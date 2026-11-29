@@ -352,7 +352,7 @@ function boot(options = {}) {
     /** Whether the answerer was registered ahead of the GUI answerer. */
     answererPrepended: () => subscriptions.some((entry) => entry.event === "approval/request" && entry.prepend === true),
     /** Drive the control route; returns the HTTP status and parsed body. */
-    async request({ method = "GET", url = host.ROUTE_PATH, host: hostHeader = "127.0.0.1:43120", body = "" } = {}) {
+    async request({ method = "GET", url = host.ROUTE_PATH, host: hostHeader = "127.0.0.1:43120", body = "", headers = {} } = {}) {
       let pathname;
       try {
         pathname = new URL(url, "http://localhost").pathname;
@@ -370,7 +370,7 @@ function boot(options = {}) {
       const req = {
         method,
         url,
-        headers: { host: hostHeader },
+        headers: { host: hostHeader, ...headers },
         destroy() {},
         on(event, callback) {
           (handlers[event] ??= []).push(callback);
@@ -564,6 +564,11 @@ console.log("dsh-approval-mode: host contract");
   const firstHistory = await ui.request({ url: host.AI_HISTORY_ROUTE_PATH + "?session=s" });
   check(firstHistory.status === 200 && firstHistory.body.entries[0]?.decision === "approved", "AI approval decisions are persisted and queryable for this session");
   check(firstHistory.body.entries[0]?.arguments?.command === "true", "the history view retains detailed redacted call arguments");
+  check(firstHistory.body.storageBytes > 0 && firstHistory.body.storageBytes === readFileSync(path.join(ui.home, "approval-mode", host.AI_HISTORY_FILE)).byteLength, "history storage reports actual on-disk bytes");
+  const unsafeClear = await ui.request({ method: "POST", url: host.AI_HISTORY_ROUTE_PATH, body: '{"action":"clear-all"}', headers: { origin: "https://evil.example", "content-type": "application/json", "x-dsh-approval-action": "clear-history" } });
+  check(unsafeClear.status === 403 && (await ui.request({ url: host.AI_HISTORY_ROUTE_PATH })).body.total > 0, "cross-origin cleanup cannot erase approval history");
+  const formClear = await ui.request({ method: "POST", url: host.AI_HISTORY_ROUTE_PATH, body: '{"action":"clear-all"}', headers: { origin: "http://127.0.0.1:43120", "content-type": "text/plain" } });
+  check(formClear.status === 403, "cleanup rejects simple cross-site form-compatible requests");
   const unreviewed = await ui.ask(ordinary("s"));
   check(unreviewed.outcome === "rejected" && !unreviewed.delegated, "an unreviewed approval request in AI mode is rejected rather than delegated");
 
@@ -634,6 +639,9 @@ console.log("dsh-approval-mode: host contract");
   ui.emit("tools/result", completedExec, { isError: false });
   const expiredGrant = await ui.ask({ ...escalation("s"), toolName: "bash", callId: "call-completed" });
   check(expiredGrant.outcome === "rejected" && !expiredGrant.delegated, "tools/result clears the one-shot AI grant and unmatched escalation is rejected");
+  const cleared = await ui.request({ method: "POST", url: host.AI_HISTORY_ROUTE_PATH, body: '{"action":"clear-all"}', headers: { origin: "http://127.0.0.1:43120", "content-type": "application/json", "x-dsh-approval-action": "clear-history" } });
+  const afterClear = await ui.request({ url: host.AI_HISTORY_ROUTE_PATH });
+  check(cleared.status === 200 && afterClear.body.total === 0 && afterClear.body.storageBytes === 0, "confirmed same-origin cleanup removes all history and reports zero bytes");
 }
 {
   const configuredCalls = [];

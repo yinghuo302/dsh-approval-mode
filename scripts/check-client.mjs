@@ -196,11 +196,11 @@ function boot({ withSettingsScope, stateQueue = [], fetchImpl, sessionId = SESSI
       queue = (values ?? []).slice();
     },
     /** Render a surface; `undefined` entries read the component's real state. */
-    render(slot, values) {
+    render(slot, values, extraProps = {}) {
       queue = (values ?? []).slice();
       const entry = surface(slot);
       if (entry === undefined) throw new Error(`no registration for ${slot}`);
-      const props = { t: translate(dictionaries) };
+      const props = { t: translate(dictionaries), ...extraProps };
       if (slot === SELECT_SLOT) {
         props.useProjection = () => null;
         props.sessionId = sessionId;
@@ -230,7 +230,7 @@ function menuitem(tree, text) {
 function recorder(respond) {
   const requests = [];
   const fetchImpl = (url, init) => {
-    const entry = { url, method: init?.method ?? "GET", body: init?.body };
+    const entry = { url, method: init?.method ?? "GET", body: init?.body, headers: init?.headers };
     requests.push(entry);
     return respond(entry);
   };
@@ -252,6 +252,26 @@ console.log("dsh-approval-mode: client bundle contract");
   check(picker !== undefined && picker.options.locale === NS, "picker binds the approval-mode dictionary");
   check(card !== undefined && card.options.key === NS, "plugin card registered into settings.plugin.item keyed by the settings namespace");
   check(card !== undefined && card.options.locale === NS, "plugin card binds the approval-mode dictionary");
+  check(ui.registrations.some((entry) => entry.slot === "plugins.row.config" && entry.options.key === "dsh-approval-mode#dsh-approval-mode"), "the current plugin-manager row has a configuration page");
+}
+{
+  const { requests, fetchImpl } = recorder(() => okJson({ ok: true, entries: [], total: 0, storageBytes: 0, nextOffset: null }));
+  const ui = boot({ fetchImpl });
+  const writes = [];
+  const form = { state: { status: "ready", writable: true, revision: 4, value: { defaultMode: "ask", reviewerProvider: "provider", reviewerModel: "model" } }, mutate: async (ops, revision) => { writes.push({ ops, revision }); return true; } };
+  const tree = ui.render("plugins.row.config", [], { view: "page", form });
+  const inputs = findBy(tree, (node) => node.type === "input");
+  check(inputs.some((input) => input.props.id === "approval-reviewer-provider" && input.props.value === "provider") && inputs.some((input) => input.props.id === "approval-reviewer-model" && input.props.value === "model"), "settings page renders configured reviewer provider and model");
+  check(collectText(tree).join(" ").includes(ui.dictionaries[NS].zh["settings.audit"]), "settings page exposes the profile-wide approval audit");
+  const save = findBy(tree, (node) => node.type === "button" && collectText(node).join("") === ui.dictionaries[NS].zh["settings.save"])[0];
+  await save.props.onClick();
+  check(writes[0]?.revision === 4 && writes[0].ops.some((op) => op.path[0] === "reviewerModel" && op.value === "model"), "settings page saves model fields using the Host form revision");
+  check(requests.some((request) => request.url.startsWith("/approval-mode/history?")), "settings page loads audit history from the Host");
+  const confirming = ui.render("plugins.row.config", ["provider", "model", "ask", false, "", { loaded: true, loading: false, error: false, entries: [], total: 2, storageBytes: 128, nextOffset: null }, true, false], { view: "page", form });
+  check(collectText(confirming).join(" ").includes("128"), "settings page displays the actual history storage size");
+  const confirm = findBy(confirming, (node) => node.type === "button" && collectText(node).join("") === ui.dictionaries[NS].zh["settings.confirmClear"])[0];
+  await confirm.props.onClick();
+  check(requests.some((request) => request.method === "POST" && request.body === '{"action":"clear-all"}' && request.headers?.["x-dsh-approval-action"] === "clear-history"), "confirmed cleanup uses the protected history endpoint");
 }
 
 // 3: a host that does not compose the settings client keeps the picker and loses only the card.

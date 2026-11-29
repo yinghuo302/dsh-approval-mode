@@ -28,7 +28,7 @@ An approval mode plugin for DSH. Adds an "approval mode" button next to the perm
 - The button turns orange in either bypass mode: a hollow shield for escalations-excepted, a bolt for full bypass
 - With Full Access permission, the button is greyed out and shows "绕过审批": DSH never issues approval requests, so the mode cannot be switched
 - Approval mode is stored in plugin configuration and its session store; switching modes never injects a message into the agent's conversation
-- Settings → Plugins configures the default approval mode and the dedicated AI reviewer route (rendered from the plugin Config on DSH 0.1.7+).
+- Open the `dsh-approval-mode` configuration page in the plugin manager to set the default approval mode and reviewer route, inspect paginated audit records from all sessions, and view record count and on-disk bytes. Clearing removes all sessions' approval history after a second confirmation; sessions and settings are unaffected.
 
 ## Configuration
 

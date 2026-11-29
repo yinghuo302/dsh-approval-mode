@@ -46,7 +46,7 @@
  * `@deepseek-ai/dsh-*` package is declared or resolved.
  */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath } from "node:path";
 import { TextDecoder } from "node:util";
@@ -1084,6 +1084,17 @@ export function apply(ctx, config) {
     }
   }
 
+  function historyStorageBytes() {
+    try { return statSync(aiHistoryPath(ctx)).size; }
+    catch (err) { if (err?.code === "ENOENT") return 0; throw err; }
+  }
+
+  /** Explicit, user-confirmed removal of the plugin-owned history only. */
+  function clearAiHistory() {
+    try { unlinkSync(aiHistoryPath(ctx)); }
+    catch (err) { if (err?.code !== "ENOENT") throw err; }
+  }
+
   function queryAiHistory(sessionId, limit, offset) {
     const all = loadAiHistory();
     const matching = sessionId === null ? all : all.filter((entry) => entry.sessionId === sessionId);
@@ -1661,6 +1672,33 @@ export function apply(ctx, config) {
         writeJson(403, { ok: false, error: "forbidden" });
         return;
       }
+      if (req.method === "POST") {
+        // A same-origin JSON request and non-simple header are required: a
+        // cross-site form cannot clear audit history from a local browser.
+        const origin = req.headers.origin;
+        let sameOrigin = false;
+        try {
+          const parsed = new URL(origin);
+          sameOrigin = (parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.host === req.headers.host;
+        } catch { /* missing or malformed Origin */ }
+        if (!sameOrigin || req.headers["x-dsh-approval-action"] !== "clear-history" || !/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] ?? "")) {
+          writeJson(403, { ok: false, error: "forbidden" });
+          return;
+        }
+        try {
+          const body = JSON.parse(await readBody(req, 1024));
+          if (!body || body.action !== "clear-all" || Object.keys(body).length !== 1) {
+            writeJson(400, { ok: false, error: "invalid-action" });
+            return;
+          }
+          clearAiHistory();
+          writeJson(200, { ok: true, total: 0, storageBytes: 0 });
+        } catch (err) {
+          console.error("[dsh-approval-mode] could not clear approval history:", err);
+          writeJson(500, { ok: false, error: "clear-failed" });
+        }
+        return;
+      }
       if (req.method !== "GET") {
         writeJson(405, { ok: false, error: "method-not-allowed" });
         return;
@@ -1684,7 +1722,12 @@ export function apply(ctx, config) {
         writeJson(400, { ok: false, error: "invalid-pagination" });
         return;
       }
-      writeJson(200, { ok: true, ...queryAiHistory(session, limit, offset) });
+      try {
+        writeJson(200, { ok: true, ...queryAiHistory(session, limit, offset), storageBytes: historyStorageBytes() });
+      } catch (err) {
+        console.error("[dsh-approval-mode] could not inspect approval history storage:", err);
+        writeJson(500, { ok: false, error: "history-unavailable" });
+      }
     }
   }), "dsh-approval-mode: AI history route");
 }
