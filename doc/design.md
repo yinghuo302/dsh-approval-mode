@@ -26,7 +26,7 @@ DSH 的审批系统（`@deepseek-ai/dsh-user-approval`）内置两种会话级�
 | `llm-auto-fallback`（AI审批） | AI 批准放行；拒绝/故障保留 DSH 的 `ask` 交用户点击 | AI 批准的请求按 `callId` 一次性放行；其他情况继续 DSH 人工审批 |
 | `bypass`（绕过审批） | 自动放行 | 自动放行 |
 
-统一 AI 模式先运行 DSH 下游 gate：只有下游为 `ask`、Bash 请求更宽 sandbox 或 `plugin_manager` 将在执行内部提权时才调用 reviewer；相同/更窄权限直接沿用 DSH 决策。工具名、描述、Schema 和完整参数交给审批模型。审批路由由 `Config.reviewerProvider` / `Config.reviewerModel` 指定；任一空字段分别从 `agentDefaultModel.currentSelection()` 补齐。对于 Bash 命令中的字面本地脚本引用，插件通过 Host `fs.resolve/contains/stat/readBytes` 只读读取 effective workspace 内的文件，不执行脚本；最多 6 个文件、每文件 8 KiB、总计 16 KiB，并递归检查可解析的 shell `source`/子脚本。动态路径、越界路径、非 UTF-8 或其余无法完整检查时不调用 reviewer，而视为审核不可用；统一 AI 模式转人工。超出大小/数量/深度限制是确定性修复条件，直接向原会话返回中性的“简化或拆分脚本后重试”建议。工具结果不披露 AI reviewer 身份或模型拒绝理由，详情只进历史和 Host 日志。常见密钥模式会在送审前脱敏，脚本正文不写入历史，但会发送给选定模型服务。普通工具审核不收到主会话历史或审批模式设置；仅 `plugin_manager` 审核会附带最近最多 3 条、每条限长的直接用户消息，以核对操作意图，不包含助手/工具/注入消息，也不写入审批历史。统一 AI 模式在 AI 拒绝/故障时保留下游 `ask`，内部提权交给 `approval/request` 的人工 answerer。AI 批准按同一 `callId` 一次性匹配并在 `tools/result` 后清理；无匹配记录时委派人工审批。人工审批默认 60 秒超时，可设置为 0（永不超时）；有限超时通过独立信号取消提示并返回拒绝。
+统一 AI 模式先运行 DSH 下游 gate：只有下游为 `ask`、Bash 请求更宽 sandbox 或 `plugin_manager` 将在执行内部提权时才调用 reviewer；相同/更窄权限直接沿用 DSH 决策。工具名、描述、Schema 和完整参数交给审批模型。审批路由由 `Config.reviewerProvider` / `Config.reviewerModel` 指定；任一空字段分别从 `agentDefaultModel.currentSelection()` 补齐。对于 Bash 命令中的字面本地脚本引用，插件通过 Host `fs.resolve/contains/stat/readBytes` 只读读取 effective workspace 内的文件，不执行脚本；最多 6 个文件、每文件 8 KiB、总计 16 KiB，并递归检查可解析的 shell `source`/子脚本。动态路径、越界路径、非 UTF-8 或其余无法完整检查时不调用 reviewer，而视为审核不可用；统一 AI 模式转人工。超出大小/数量/深度限制是确定性修复条件，直接向原会话返回中性的“简化或拆分脚本后重试”建议。工具结果不披露 AI reviewer 身份或模型拒绝理由，详情只进历史和 Host 日志。常见密钥模式会在送审前脱敏，脚本正文不写入历史，但会发送给选定模型服务。普通工具审核不收到主会话历史或审批模式设置；仅 `plugin_manager` 审核会附带最近最多 3 条、每条限长的直接用户消息，以核对操作意图，不包含助手/工具/注入消息，也不写入审批历史。统一 AI 模式在 AI 拒绝/故障时保留下游 `ask`，内部提权交给 `approval/request` 的人工 answerer。AI 批准按同一 `callId` 一次性匹配并在 `tools/result` 后清理；无匹配记录时委派人工审批。人工审批与 `ask_user_question` 共用超时：默认 -1（永不），0 立即超时；有限超时通过独立信号取消提示。人工审批超时拒绝；提问超时由审批模型返回明确标记为 AI 建议、非用户授权的文本，结构化计划审批等不自动代答。
 
 「提权」指 `@deepseek-ai/dsh-sandbox` 的 `approveEscalation()`：受限调用被拒绝后，模型用 `sandbox_permissions` + `justification` 重试同一次调用，请求一次严格更宽的模式。它是唯一会**放宽**沙箱边界的审批，因此单独成一档。
 
@@ -49,7 +49,7 @@ DSH 的审批系统（`@deepseek-ai/dsh-user-approval`）内置两种会话级�
 │ ├─ tools/pre-execute（prepend: true）                       │
 │ │    统一 AI 模式 -> DSH ask / sandbox 扩权 / 内部提权时审 │
 │ │    AI 拒绝/故障 -> 保留下游 ask，内部提权交后续手动       │
-│ │    人工审批到期 -> 取消待处理提示并拒绝（0 表示永不）    │
+│ │    人工审批到期 -> 取消待处理提示并拒绝（-1 表示永不）   │
 │ ├─ approval/request 应答器（prepend: true）                │
 │ │    bypass                    -> "allowed-once"           │
 │ │    bypass-except-escalation  -> 提权人工审批，其余放行    │

@@ -298,6 +298,7 @@ function boot(options = {}) {
     },
     get(name) {
       if (name === "llm") return options.llm;
+      if (name === "userQuestions") return options.userQuestions;
       if (name === "approval") return options.approval ?? { request: (request) => (listeners.get("approval/request") ?? [])[0](request, pendingManualNext) };
       if (name === "agentDefaultModel") return options.agentDefaultModel;
       if (name === "sandboxPolicy") return options.sandboxPolicy;
@@ -362,6 +363,15 @@ function boot(options = {}) {
     async preExecute(exec, downstream = { kind: "allow" }) {
       const handler = (listeners.get("tools/pre-execute") ?? [])[0];
       return handler === undefined ? downstream : handler(exec, async () => downstream);
+    },
+    async executeQuestion(request, answerer, toolName = "ask_user_question") {
+      const exec = { name: toolName, agent: request.agent, signal: request.signal };
+      const execute = (listeners.get("tools/execute") ?? [])[0];
+      const question = (listeners.get("user-questions/request") ?? [])[0];
+      return execute(exec, () => question(request, answerer));
+    },
+    dispatchQuestion(request, answerer) {
+      return (listeners.get("user-questions/request") ?? [])[0](request, answerer);
     },
     /** Whether the answerer was registered ahead of the GUI answerer. */
     answererPrepended: () => subscriptions.some((entry) => entry.event === "approval/request" && entry.prepend === true),
@@ -474,7 +484,7 @@ console.log("dsh-approval-mode: host contract");
   check(field?.fallback() === "ask", "the config field defaults to ask");
   check(providerField?.isVolatile === true && modelField?.isVolatile === true, "reviewer provider and model are live configurable fields");
   check(providerField?.fallback() === "" && modelField?.fallback() === "", "empty reviewer fields inherit the current default selection");
-  check(host.Config?.shape?.[host.MANUAL_TIMEOUT_FIELD]?.fallback() === 60 && host.Config?.shape?.[host.MANUAL_TIMEOUT_FIELD]?.isVolatile, "manual timeout defaults to 60 seconds and supports live updates");
+  check(host.Config?.shape?.[host.MANUAL_TIMEOUT_FIELD]?.fallback() === -1 && host.Config?.shape?.[host.MANUAL_TIMEOUT_FIELD]?.isVolatile, "manual timeout defaults to never and supports live updates");
   check(host.normalizeApprovalMode("llm-auto") === "llm-auto-fallback", "the old fail-closed AI mode migrates to the unified AI mode");
 }
 
@@ -493,8 +503,10 @@ console.log("dsh-approval-mode: host contract");
   check(outcomes.every(({ result, aborted }) => result.outcome === "rejected" && aborted), "manual approval timeout aborts the presented request and rejects for default, tool-auto, and AI modes");
   const late = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(1), approval: { request: (req) => new Promise((resolve) => req.signal.addEventListener("abort", () => resolve("allowed-once"), { once: true })) } });
   check((await late.ask(ordinary("late"))).outcome === "rejected", "a late approval cannot override an expired timeout");
-  const never = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(0), approval: { request() { throw new Error("must not wrap an infinite wait"); } } });
-  check((await never.ask(ordinary("never"))).delegated, "zero timeout leaves manual approval pending without a timeout wrapper");
+  const never = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(-1), approval: { request() { throw new Error("must not wrap an infinite wait"); } } });
+  check((await never.ask(ordinary("never"))).delegated, "minus-one timeout leaves manual approval pending without a timeout wrapper");
+  const immediate = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(0) });
+  check((await immediate.ask(ordinary("immediate"))).outcome === "rejected", "zero timeout immediately rejects a manual approval");
   const allowed = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(1), approval: { request: async () => "allowed-once" } });
   check((await allowed.ask(ordinary("allowed"))).outcome === "allowed-once", "a manual approval before the deadline is honored");
   let presentedSignal;
@@ -503,6 +515,52 @@ console.log("dsh-approval-mode: host contract");
   const pending = ui.ask({ ...ordinary("cancel"), signal: parent.signal });
   parent.abort();
   check((await pending).outcome === "cancelled" && presentedSignal.aborted, "parent cancellation propagates without being mistaken for timeout rejection");
+}
+
+// Question timeouts use the reviewer as an explicitly non-human adviser.
+{
+  const agent = { id: "question-session" };
+  const question = { id: "q1", question: "Which color?", options: [{ label: "blue" }, { label: "red" }] };
+  const controller = new AbortController();
+  const calls = [];
+  const llm = { async *stream(options) { calls.push(options); yield { type: "text-delta", index: 0, text: '{"answers":[{"id":"q1","suggestion":"Blue is a reasonable choice"}]}' }; yield { type: "finish", reason: { kind: "stop" } }; } };
+  const ui = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(0), llm, agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) } });
+  const answer = await ui.executeQuestion({ agent, questions: [question], signal: controller.signal }, () => { throw new Error("immediate timeout should not show a question"); });
+  check(calls.length === 1 && answer.answers[0].selected.length === 0 && answer.answers[0].custom.includes("用户未回应") && answer.answers[0].custom.includes("Blue"), "immediate question timeout returns marked AI advice, never a purported human selection");
+  const planned = { ...question, intent: { kind: "plan-review", approve: "blue" } };
+  const human = { answers: [{ id: "q1", selected: ["red"] }] };
+  check(await ui.executeQuestion({ agent, questions: [planned], signal: controller.signal }, async () => human) === human && calls.length === 1, "plan-review decisions always remain user-only");
+  check(await ui.executeQuestion({ agent, questions: [question], signal: controller.signal }, async () => human, "different_tool") === human && calls.length === 1, "other question consumers are not intercepted");
+  const neverUi = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(-1), llm, agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) } });
+  check(await neverUi.executeQuestion({ agent, questions: [question], signal: controller.signal }, async () => human) === human, "never timeout preserves the human answer");
+  const early = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(1), llm, agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) }, userQuestions: { ask: async () => human } });
+  const beforeEarly = calls.length;
+  check(await early.executeQuestion({ agent, questions: [question], signal: controller.signal }, async () => { throw new Error("unexpected original answerer"); }) === human && calls.length === beforeEarly, "a human answer before the deadline is returned without AI calls");
+  const noLlm = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(0) });
+  const unavailable = await noLlm.executeQuestion({ agent, questions: [question], signal: controller.signal }, async () => human);
+  check(unavailable.answers[0].selected.length === 0 && unavailable.answers[0].custom.includes("未能生成建议"), "missing AI reviewer returns a clearly marked no-answer rather than inventing a choice");
+  const malformedUi = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(0), agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) }, llm: { async *stream() { yield { type: "text-delta", index: 0, text: "not-json" }; yield { type: "finish", reason: { kind: "stop" } }; } } });
+  const malformed = await malformedUi.executeQuestion({ agent, questions: [question], signal: controller.signal }, async () => human);
+  check(malformed.answers[0].selected.length === 0 && malformed.answers[0].custom.includes("未能生成建议"), "invalid reviewer output cannot be mistaken for a user answer");
+  const routes = [];
+  const fallbackUi = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(0), reviewerProvider: liveRef("bad"), reviewerModel: liveRef("missing"), agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) }, llm: { listProviders: () => [{ id: "bad" }, { id: "p" }], async *stream(options) { routes.push(options.provider); if (options.provider === "bad") { yield { type: "finish", reason: { kind: "error", failure: { code: "MODEL_NOT_FOUND" } } }; return; } yield { type: "text-delta", index: 0, text: '{"answers":[{"id":"q1","suggestion":"Blue"}]}' }; yield { type: "finish", reason: { kind: "stop" } }; } } });
+  const fallbackAnswer = await fallbackUi.executeQuestion({ agent, questions: [question], signal: controller.signal }, async () => human);
+  check(routes.join(",") === "bad,p" && fallbackAnswer.answers[0].custom.includes("Blue"), "automatic answers retry with the default model when the configured reviewer ID is invalid");
+  let withdrew = false;
+  let timedUi;
+  timedUi = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(1), llm, agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) }, userQuestions: { ask: (req) => timedUi.dispatchQuestion({ ...req }, () => new Promise((resolve, reject) => req.signal.addEventListener("abort", () => { withdrew = true; reject(new Error("aborted")); }, { once: true }))) } });
+  const timedAnswer = await timedUi.executeQuestion({ agent, questions: [question], signal: controller.signal }, async () => human);
+  check(withdrew && timedAnswer.answers[0].custom.includes("用户未回应"), "expired questions withdraw the prompt before generating AI advice");
+  const noProviderUi = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(1), llm, agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) }, userQuestions: { ask: async () => { throw Object.assign(new Error("no provider"), { code: "NO_PROVIDER" }); } } });
+  const noProviderAnswer = await noProviderUi.executeQuestion({ agent, questions: [question], signal: controller.signal }, async () => human);
+  check(noProviderAnswer.answers[0].custom.includes("用户未回应"), "without a connected answerer the question waits until the deadline and receives AI advice");
+  const abortParent = new AbortController();
+  const beforeAbort = calls.length;
+  const pendingQuestion = timedUi.executeQuestion({ agent, questions: [question], signal: abortParent.signal }, async () => human);
+  abortParent.abort(new Error("caller cancelled"));
+  let cancelled = false;
+  try { await pendingQuestion; } catch { cancelled = true; }
+  check(cancelled && calls.length === beforeAbort, "caller cancellation is propagated and never triggers AI advice");
 }
 
 // 1a: history sanitization removes credentials and bounds model/tool payloads.
