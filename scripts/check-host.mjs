@@ -328,7 +328,8 @@ function boot(options = {}) {
     ...(live === undefined ? {} : { [host.DEFAULT_MODE_FIELD]: live }),
     ...(options.reviewerProvider === undefined ? {} : { [host.REVIEWER_PROVIDER_FIELD]: options.reviewerProvider }),
     ...(options.reviewerModel === undefined ? {} : { [host.REVIEWER_MODEL_FIELD]: options.reviewerModel }),
-    ...(options.manualTimeout === undefined ? {} : { [host.MANUAL_TIMEOUT_FIELD]: options.manualTimeout })
+    ...(options.manualTimeout === undefined ? {} : { [host.MANUAL_TIMEOUT_FIELD]: options.manualTimeout }),
+    ...(options.timedChoice === undefined ? {} : { [host.TIMED_CHOICE_FIELD]: options.timedChoice })
   };
   host.apply(ctx, Object.keys(pluginConfig).length === 0 ? undefined : pluginConfig);
 
@@ -515,6 +516,35 @@ console.log("dsh-approval-mode: host contract");
   const pending = ui.ask({ ...ordinary("cancel"), signal: parent.signal });
   parent.abort();
   check((await pending).outcome === "cancelled" && presentedSignal.aborted, "parent cancellation propagates without being mistaken for timeout rejection");
+}
+
+// Each session owns its timeout; changes affect subsequent interactions only.
+{
+  const defaultTimeout = liveRef(-1);
+  const ui = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: defaultTimeout, timedChoice: liveRef(45) });
+  ui.emit("agent/created", { agent: { id: "a" }, source: "startup" });
+  ui.emit("agent/created", { agent: { id: "b" }, source: "startup" });
+  const url = host.SESSION_TIMEOUT_ROUTE_PATH + "?session=a";
+  const initial = await ui.request({ url });
+  check(initial.body.timeoutSeconds === -1 && initial.body.timedChoiceSeconds === 45, "session timeout starts from the profile default and offers the configured positive duration");
+  const unsafe = await ui.request({ method: "POST", url, body: '{"timeoutSeconds":0}', headers: { origin: "https://attacker.invalid", "content-type": "application/json", "x-dsh-approval-action": "set-timeout" } });
+  check(unsafe.status === 403, "cross-origin requests cannot change session timeout");
+  const headers = { origin: "http://127.0.0.1:43120", "content-type": "application/json", "x-dsh-approval-action": "set-timeout" };
+  check((await ui.request({ method: "POST", url, body: '{"timeoutSeconds":0}', headers })).status === 200, "the current session can switch to immediate timeout");
+  check((await ui.ask(ordinary("a"))).outcome === "rejected" && (await ui.ask(ordinary("b"))).delegated, "changing one session affects its next approval without changing another session");
+  const questionAgent = { id: "a" };
+  const questionResult = await ui.executeQuestion({ agent: questionAgent, questions: [{ id: "q", question: "Choose?" }], signal: new AbortController().signal }, async () => { throw new Error("must time out immediately"); });
+  check(questionResult.answers[0].custom.includes("用户未回应"), "the same session override applies to its question timeout");
+  await ui.request({ method: "POST", url, body: '{"timeoutSeconds":-1}', headers });
+  check((await ui.ask(ordinary("a"))).delegated, "the same session can change timeout again during its lifetime");
+  await ui.request({ method: "POST", url, body: '{"timeoutSeconds":0}', headers });
+  defaultTimeout.state.value = 15;
+  check((await ui.request({ url: host.SESSION_TIMEOUT_ROUTE_PATH + "?session=b" })).body.timeoutSeconds === -1, "profile default changes do not rewrite initialized session timeouts");
+  ui.emit("agent/created", { agent: { id: "c" }, source: "startup" });
+  check((await ui.request({ url: host.SESSION_TIMEOUT_ROUTE_PATH + "?session=c" })).body.timeoutSeconds === 15, "new sessions snapshot the updated default timeout");
+  const restarted = boot({ generation: "forms", home: ui.home, config: liveRef("ask"), manualTimeout: liveRef(-1), timedChoice: liveRef(45) });
+  check((await restarted.request({ url })).body.timeoutSeconds === 0, "per-session timeout survives plugin restart");
+  check((await ui.request({ method: "POST", url, body: '{"timeoutSeconds":86401}', headers })).status === 400, "invalid session timeout values are rejected");
 }
 
 // Question timeouts use the reviewer as an explicitly non-human adviser.
@@ -1058,7 +1088,8 @@ console.log("dsh-approval-mode: host contract");
   check(host.parseSessionStore("null") === null, "parseSessionStore rejects a JSON null document");
   check(deepEqual(host.parseSessionStore("{\"sessions\":{\"a\":\"bypass\",\"__proto__\":\"bypass\",\"b\":\"nope\"}}"), { a: "bypass" }), "parseSessionStore drops reserved keys and out-of-vocabulary modes");
   check(deepEqual(host.parseSessionStore("{\"a\":\"ask\"}"), { a: "ask" }), "parseSessionStore also reads a bare mode map");
-  check(deepEqual(host.parseSessionStoreDocument("{\"version\":2,\"sessions\":{\"a\":\"ask\"},\"lastUsedMode\":\"llm-auto-fallback\"}"), { sessions: { a: "ask" }, lastUsedMode: "llm-auto-fallback" }), "the versioned store preserves the last-used mode for fresh sessions");
+  check(deepEqual(host.parseSessionStoreDocument("{\"version\":2,\"sessions\":{\"a\":\"ask\"},\"lastUsedMode\":\"llm-auto-fallback\"}"), { sessions: { a: "ask" }, timeouts: {}, lastUsedMode: "llm-auto-fallback" }), "the versioned store preserves the last-used mode for fresh sessions");
+  check(deepEqual(host.sanitizeSessionTimeouts({ a: -1, b: 0, c: 15, d: 1.5, e: 86401, constructor: 0 }), { a: -1, b: 0, c: 15 }), "session timeout migration drops invalid values and reserved identifiers");
 }
 
 // 9: the legacy namespace still decides the default, migrations included.

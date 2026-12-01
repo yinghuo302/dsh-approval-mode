@@ -123,6 +123,10 @@ export const REVIEWER_MODEL_FIELD = "reviewerModel";
 export const MANUAL_TIMEOUT_FIELD = "manualTimeoutSeconds";
 export const DEFAULT_MANUAL_TIMEOUT_SECONDS = -1;
 export const MAX_MANUAL_TIMEOUT_SECONDS = 86400;
+/** Positive duration offered alongside the never/immediate session choices. */
+export const TIMED_CHOICE_FIELD = "manualTimedSeconds";
+export const DEFAULT_TIMED_CHOICE_SECONDS = 60;
+export const isValidManualTimeout = (value) => Number.isInteger(value) && value >= -1 && value <= MAX_MANUAL_TIMEOUT_SECONDS;
 
 /**
  * Legacy namespace schema (DSH <= 0.1.6).
@@ -141,6 +145,7 @@ export const MODE_SCHEMA = z.object({
   reviewerProvider: z.string().default(""),
   reviewerModel: z.string().default(""),
   manualTimeoutSeconds: z.number().min(-1).max(MAX_MANUAL_TIMEOUT_SECONDS).default(DEFAULT_MANUAL_TIMEOUT_SECONDS),
+  manualTimedSeconds: z.number().min(1).max(MAX_MANUAL_TIMEOUT_SECONDS).default(DEFAULT_TIMED_CHOICE_SECONDS),
   sessions: z.dict(z.union(MODES)).default({})
 });
 
@@ -149,6 +154,7 @@ const defaultModeField = z.union(MODES).default(DEFAULT_MODE);
 const reviewerProviderField = z.string().default("");
 const reviewerModelField = z.string().default("");
 const manualTimeoutField = z.number().min(-1).max(MAX_MANUAL_TIMEOUT_SECONDS).default(DEFAULT_MANUAL_TIMEOUT_SECONDS);
+const timedChoiceField = z.number().min(1).max(MAX_MANUAL_TIMEOUT_SECONDS).default(DEFAULT_TIMED_CHOICE_SECONDS);
 const liveField = (field) => typeof field.volatile === "function" ? field.volatile() : field;
 
 /**
@@ -165,7 +171,8 @@ export const Config = z.object({
   [DEFAULT_MODE_FIELD]: liveField(defaultModeField),
   [REVIEWER_PROVIDER_FIELD]: liveField(reviewerProviderField),
   [REVIEWER_MODEL_FIELD]: liveField(reviewerModelField),
-  [MANUAL_TIMEOUT_FIELD]: liveField(manualTimeoutField)
+  [MANUAL_TIMEOUT_FIELD]: liveField(manualTimeoutField),
+  [TIMED_CHOICE_FIELD]: liveField(timedChoiceField)
 });
 
 /** Control route path served by this plugin. */
@@ -190,6 +197,8 @@ export const SESSION_STORE_VERSION = 2;
 export const AI_HISTORY_ROUTE_PATH = `${ROUTE_PATH}/history`;
 /** Read-only provider/model directory for the reviewer selector. */
 export const REVIEWER_MODELS_ROUTE_PATH = `${ROUTE_PATH}/models`;
+/** Session timeout override selector, separate from approval-mode state. */
+export const SESSION_TIMEOUT_ROUTE_PATH = `${ROUTE_PATH}/timeout`;
 
 /** File holding the bounded, secret-redacted AI decision history. */
 export const AI_HISTORY_FILE = "ai-approval-history.json";
@@ -277,6 +286,16 @@ export function sanitizeSessions(value) {
   return out;
 }
 
+/** Keep only valid timeout overrides for safe session identifiers. */
+export function sanitizeSessionTimeouts(value) {
+  const out = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+  for (const [key, timeout] of Object.entries(value)) {
+    if (isSessionAddress(key) && isValidManualTimeout(timeout)) out[key] = timeout;
+  }
+  return out;
+}
+
 /**
  * Parse a {@link SESSION_STORE_FILE} document.
  * @param text - raw file contents.
@@ -295,6 +314,7 @@ export function parseSessionStoreDocument(text) {
   const sessions = hasEnvelope ? parsed.sessions : parsed;
   return {
     sessions: sanitizeSessions(sessions),
+    timeouts: hasEnvelope ? sanitizeSessionTimeouts(parsed.timeouts) : {},
     lastUsedMode: hasEnvelope && MODES.includes(parsed.lastUsedMode) ? parsed.lastUsedMode : undefined
   };
 }
@@ -753,6 +773,7 @@ function createSessionModes(ctx, legacySeed) {
   let path = null;
   let loaded = false;
   let modes = {};
+  let timeouts = {};
   let lastUsedMode;
 
   function storePath() {
@@ -768,6 +789,7 @@ function createSessionModes(ctx, legacySeed) {
       const document = {
         version: SESSION_STORE_VERSION,
         sessions: modes,
+        timeouts,
         ...(MODES.includes(lastUsedMode) ? { lastUsedMode } : {})
       };
       writeFileSync(temporary, `${JSON.stringify(document, null, 2)}\n`, "utf8");
@@ -804,6 +826,7 @@ function createSessionModes(ctx, legacySeed) {
         return;
       }
       modes = parsed.sessions;
+      timeouts = parsed.timeouts;
       lastUsedMode = parsed.lastUsedMode;
       return;
     }
@@ -820,6 +843,22 @@ function createSessionModes(ctx, legacySeed) {
     get(sessionId) {
       load();
       return typeof sessionId === "string" ? modes[sessionId] : undefined;
+    },
+    /** A session-specific timeout, or undefined when it follows the default. */
+    getTimeout(sessionId) {
+      load();
+      return isSessionAddress(sessionId) ? timeouts[sessionId] : undefined;
+    },
+    setTimeout(sessionId, timeout) {
+      load();
+      if (!isSessionAddress(sessionId) || !isValidManualTimeout(timeout)) return false;
+      const previous = timeouts[sessionId];
+      if (previous === timeout) return true;
+      timeouts[sessionId] = timeout;
+      if (persist()) return true;
+      if (previous === undefined) delete timeouts[sessionId];
+      else timeouts[sessionId] = previous;
+      return false;
     },
     /** Most recently used choice, applied only to newly started sessions. */
     lastUsedMode() {
@@ -882,6 +921,8 @@ export function apply(ctx, config) {
   const declaredReviewerModel = typeof initial[REVIEWER_MODEL_FIELD] === "string" ? initial[REVIEWER_MODEL_FIELD].trim() : "";
   const timeoutConfig = initial[MANUAL_TIMEOUT_FIELD];
   const liveTimeout = timeoutConfig !== null && typeof timeoutConfig === "object" && typeof timeoutConfig.get === "function" ? timeoutConfig : null;
+  const timedChoiceConfig = initial[TIMED_CHOICE_FIELD];
+  const liveTimedChoice = timedChoiceConfig !== null && typeof timedChoiceConfig === "object" && typeof timedChoiceConfig.get === "function" ? timedChoiceConfig : null;
 
   /** The settings service of DSH <= 0.1.6 (namespace document). */
   let legacySettings = null;
@@ -925,9 +966,15 @@ export function apply(ctx, config) {
   // Seed only genuinely new session agents; resumed sessions retain their own
   // stored mode (or the configured fallback) rather than changing retroactively.
   ctx.on("agent/created", ({ agent, source }) => {
-    if (source !== "startup" && source !== "clear") return;
     const sessionId = sessionIdOf(agent);
-    if (!isSessionAddress(sessionId) || sessionModes.get(sessionId) !== undefined) return;
+    if (!isSessionAddress(sessionId)) return;
+    // Snapshot the default into each new or previously uninitialized session;
+    // future global changes never rewrite an existing session's choice.
+    if (sessionModes.getTimeout(sessionId) === undefined && !sessionModes.setTimeout(sessionId, readDefaultTimeout())) {
+      console.error(`[dsh-approval-mode] could not initialize timeout for session ${sessionId}`);
+    }
+    if (source !== "startup" && source !== "clear") return;
+    if (sessionModes.get(sessionId) !== undefined) return;
     const lastUsed = sessionModes.lastUsedMode();
     if (!MODES.includes(lastUsed)) return;
     if (!sessionModes.set(sessionId, lastUsed, false)) {
@@ -958,14 +1005,28 @@ export function apply(ctx, config) {
     return normalizeApprovalMode(declaredDefault ?? DEFAULT_MODE);
   }
 
-  function readManualTimeout() {
+  function readDefaultTimeout() {
     let value;
     try {
       value = legacySettings !== null ? legacySettings.get(NS)?.[MANUAL_TIMEOUT_FIELD] : liveTimeout !== null ? liveTimeout.get() : timeoutConfig;
     } catch (err) {
       console.error("[dsh-approval-mode] reading manual approval timeout failed:", err);
     }
-    return Number.isInteger(value) && value >= -1 && value <= MAX_MANUAL_TIMEOUT_SECONDS ? value : DEFAULT_MANUAL_TIMEOUT_SECONDS;
+    return isValidManualTimeout(value) ? value : DEFAULT_MANUAL_TIMEOUT_SECONDS;
+  }
+
+  function readManualTimeout(sessionId) {
+    return sessionModes.getTimeout(sessionId) ?? readDefaultTimeout();
+  }
+
+  function readTimedChoice() {
+    let value;
+    try {
+      value = legacySettings !== null ? legacySettings.get(NS)?.[TIMED_CHOICE_FIELD] : liveTimedChoice !== null ? liveTimedChoice.get() : timedChoiceConfig;
+    } catch (err) {
+      console.error("[dsh-approval-mode] reading timed choice failed:", err);
+    }
+    return Number.isInteger(value) && value >= 1 && value <= MAX_MANUAL_TIMEOUT_SECONDS ? value : DEFAULT_TIMED_CHOICE_SECONDS;
   }
 
   function readReviewerOverride() {
@@ -1528,7 +1589,7 @@ export function apply(ctx, config) {
   ctx.on("user-questions/request", async (request, next) => {
     const exec = questionDispatch.getStore();
     if (!exec || exec.name !== "ask_user_question" || !exec.agent || request.agent !== exec.agent || delegatedQuestionSignals.has(request.signal) || request.questions.some((question) => question.intent)) return next();
-    const seconds = readManualTimeout();
+    const seconds = readManualTimeout(sessionIdOf(request.agent));
     if (seconds === -1) return next();
     if (request.signal?.aborted) return next();
     if (seconds === 0) return automaticQuestionAnswer(request);
@@ -1609,7 +1670,7 @@ export function apply(ctx, config) {
   // identity-tracking prevents this listener from re-wrapping that request.
   const timeoutDelegations = new WeakSet();
   async function delegateManualWithTimeout(req, next) {
-    const seconds = readManualTimeout();
+    const seconds = readManualTimeout(sessionIdOf(req?.agent));
     if (seconds === -1) return next();
     if (req?.signal?.aborted) return "cancelled";
     if (seconds === 0) return "rejected";
@@ -1810,6 +1871,36 @@ export function apply(ctx, config) {
       writeJson(200, { ok: true, mode, defaultMode: after.defaultMode, changed: true });
     }
   }), "dsh-approval-mode: control route");
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: "exact",
+    path: SESSION_TIMEOUT_ROUTE_PATH,
+    handler: async (req, res) => {
+      const reply = (status, body) => {
+        res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        res.end(JSON.stringify(body));
+      };
+      if (!isLoopbackRequest(req)) return reply(403, { ok: false, error: "forbidden" });
+      let session;
+      try { session = new URL(req.url ?? SESSION_TIMEOUT_ROUTE_PATH, "http://localhost").searchParams.get("session"); }
+      catch { return reply(400, { ok: false, error: "bad-url" }); }
+      if (!isSessionAddress(session)) return reply(400, { ok: false, error: "invalid-session" });
+      if (req.method === "GET") return reply(200, { ok: true, session, timeoutSeconds: readManualTimeout(session), timedChoiceSeconds: readTimedChoice(), hasOverride: sessionModes.getTimeout(session) !== undefined });
+      if (req.method !== "POST") return reply(405, { ok: false, error: "method-not-allowed" });
+      let sameOrigin = false;
+      try {
+        const origin = new URL(req.headers.origin);
+        sameOrigin = (origin.protocol === "http:" || origin.protocol === "https:") && origin.host === req.headers.host;
+      } catch { /* missing or malformed origin */ }
+      if (!sameOrigin || req.headers["x-dsh-approval-action"] !== "set-timeout" || !/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] ?? "")) return reply(403, { ok: false, error: "forbidden" });
+      let body;
+      try { body = JSON.parse(await readBody(req, 1024)); }
+      catch { return reply(400, { ok: false, error: "bad-json" }); }
+      if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 1 || !isValidManualTimeout(body.timeoutSeconds)) return reply(400, { ok: false, error: "invalid-timeout" });
+      if (!sessionModes.setTimeout(session, body.timeoutSeconds)) return reply(500, { ok: false, error: "store-write-failed" });
+      return reply(200, { ok: true, session, timeoutSeconds: readManualTimeout(session), timedChoiceSeconds: readTimedChoice(), hasOverride: true });
+    }
+  }), "dsh-approval-mode: session timeout route");
 
   ctx.effect(() => ctx.webServer.register({
     kind: "exact",

@@ -253,6 +253,7 @@ console.log("dsh-approval-mode: client bundle contract");
   check(card !== undefined && card.options.key === NS, "plugin card registered into settings.plugin.item keyed by the settings namespace");
   check(card !== undefined && card.options.locale === NS, "plugin card binds the approval-mode dictionary");
   check(ui.registrations.some((entry) => entry.slot === "plugins.row.config" && entry.options.key === "dsh-approval-mode#dsh-approval-mode"), "the current plugin-manager row has a configuration page");
+  check(ui.registrations.some((entry) => entry.slot === SELECT_SLOT && entry.options.id === "approval-timeout-select" && entry.options.order === 51), "the session timeout selector is registered next to approval mode");
 }
 {
   const { requests, fetchImpl } = recorder(() => okJson({ ok: true, entries: [], total: 0, storageBytes: 0, nextOffset: null }));
@@ -274,6 +275,7 @@ console.log("dsh-approval-mode: client bundle contract");
   await save.props.onClick();
   check(writes[0]?.revision === 4 && writes[0].ops.some((op) => op.path[0] === "reviewerModel" && op.value === "model"), "settings page saves model fields using the Host form revision");
   check(writes[0]?.ops.some((op) => op.path[0] === "manualTimeoutSeconds" && op.value === -1), "settings page defaults to never timing out");
+  check(writes[0]?.ops.some((op) => op.path[0] === "manualTimedSeconds" && op.value === 60), "settings page saves the positive session timeout option");
   const neverTree = ui.render("plugins.row.config", [undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, "0"], { view: "page", form });
   await findBy(neverTree, (node) => node.type === "button" && collectText(node).join("") === ui.dictionaries[NS].zh["settings.save"])[0].props.onClick();
   check(writes.at(-1)?.ops.some((op) => op.path[0] === "manualTimeoutSeconds" && op.value === 0), "settings page supports saving immediate timeout as zero");
@@ -288,6 +290,21 @@ console.log("dsh-approval-mode: client bundle contract");
   const confirm = findBy(confirming, (node) => node.type === "button" && collectText(node).join("") === ui.dictionaries[NS].zh["settings.confirmClear"])[0];
   await confirm.props.onClick();
   check(requests.some((request) => request.method === "POST" && request.body === '{"action":"clear-all"}' && request.headers?.["x-dsh-approval-action"] === "clear-history"), "confirmed cleanup uses the protected history endpoint");
+}
+
+// Session timeout selector retains a separate address and three choices.
+{
+  const { requests, fetchImpl } = recorder((entry) => okJson({ ok: true, session: "session-a", timeoutSeconds: entry.method === "POST" ? JSON.parse(entry.body).timeoutSeconds : -1, timedChoiceSeconds: 45 }));
+  const ui = boot({ fetchImpl });
+  const selector = ui.registrations.find((entry) => entry.options.id === "approval-timeout-select");
+  ui.setQueue([{ session: "session-a", ready: true, saving: false, error: false, value: -1, timed: 45 }]);
+  const tree = selector.component({ sessionId: "session-a", t: translate(ui.dictionaries) });
+  const select = findBy(tree, (node) => node.type === "select")[0];
+  const values = findBy(select, (node) => node.type === "option").map((node) => node.props.value);
+  check(values.includes(-1) && values.includes(0) && values.includes(45), "session timeout selector offers never, immediate, and the configured duration");
+  select.props.onChange({ target: { value: "0" } });
+  await tick();
+  check(requests.some((request) => request.method === "POST" && request.url === "/approval-mode/timeout?session=session-a" && request.body === '{"timeoutSeconds":0}' && request.headers?.["x-dsh-approval-action"] === "set-timeout"), "session timeout selection writes only the addressed session");
 }
 
 // 3: a host that does not compose the settings client keeps the picker and loses only the card.
