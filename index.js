@@ -98,7 +98,7 @@ export const BYPASS = "bypass";
 /** Auto-approve every tool call except a sandbox escalation. */
 export const BYPASS_EXCEPT_ESCALATION = "bypass-except-escalation";
 
-/** Ask the configured LLM to decide; rejection or failure denies the request. */
+/** Legacy AI mode ID, normalized to the unified AI-to-manual mode. */
 export const LLM_AUTO = "llm-auto";
 
 /** Ask the LLM first, then hand denials and review failures to the user. */
@@ -106,6 +106,10 @@ export const LLM_AUTO_FALLBACK = "llm-auto-fallback";
 
 /** Every approval mode this plugin can put a session in. */
 export const MODES = [ASK, BYPASS_EXCEPT_ESCALATION, LLM_AUTO, LLM_AUTO_FALLBACK, BYPASS];
+/** Both legacy values now resolve to the unified AI-then-manual mode. */
+export function normalizeApprovalMode(mode) {
+  return mode === LLM_AUTO ? LLM_AUTO_FALLBACK : mode;
+}
 
 /** Mode every unresolved read falls back to. */
 export const DEFAULT_MODE = ASK;
@@ -114,6 +118,10 @@ export const DEFAULT_MODE = ASK;
 export const DEFAULT_MODE_FIELD = "defaultMode";
 export const REVIEWER_PROVIDER_FIELD = "reviewerProvider";
 export const REVIEWER_MODEL_FIELD = "reviewerModel";
+/** Manual approval timeout in seconds; zero means never expire. */
+export const MANUAL_TIMEOUT_FIELD = "manualTimeoutSeconds";
+export const DEFAULT_MANUAL_TIMEOUT_SECONDS = 60;
+export const MAX_MANUAL_TIMEOUT_SECONDS = 86400;
 
 /**
  * Legacy namespace schema (DSH <= 0.1.6).
@@ -131,6 +139,7 @@ export const MODE_SCHEMA = z.object({
   defaultMode: z.union(MODES),
   reviewerProvider: z.string().default(""),
   reviewerModel: z.string().default(""),
+  manualTimeoutSeconds: z.number().min(0).max(MAX_MANUAL_TIMEOUT_SECONDS).default(DEFAULT_MANUAL_TIMEOUT_SECONDS),
   sessions: z.dict(z.union(MODES)).default({})
 });
 
@@ -138,6 +147,7 @@ export const MODE_SCHEMA = z.object({
 const defaultModeField = z.union(MODES).default(DEFAULT_MODE);
 const reviewerProviderField = z.string().default("");
 const reviewerModelField = z.string().default("");
+const manualTimeoutField = z.number().min(0).max(MAX_MANUAL_TIMEOUT_SECONDS).default(DEFAULT_MANUAL_TIMEOUT_SECONDS);
 const liveField = (field) => typeof field.volatile === "function" ? field.volatile() : field;
 
 /**
@@ -153,7 +163,8 @@ const liveField = (field) => typeof field.volatile === "function" ? field.volati
 export const Config = z.object({
   [DEFAULT_MODE_FIELD]: liveField(defaultModeField),
   [REVIEWER_PROVIDER_FIELD]: liveField(reviewerProviderField),
-  [REVIEWER_MODEL_FIELD]: liveField(reviewerModelField)
+  [REVIEWER_MODEL_FIELD]: liveField(reviewerModelField),
+  [MANUAL_TIMEOUT_FIELD]: liveField(manualTimeoutField)
 });
 
 /** Control route path served by this plugin. */
@@ -237,7 +248,7 @@ export function isEscalationRequest(req) {
  */
 export function defaultModeOf(value) {
   const stored = value?.defaultMode ?? value?.mode;
-  return MODES.includes(stored) ? stored : DEFAULT_MODE;
+  return MODES.includes(stored) ? normalizeApprovalMode(stored) : DEFAULT_MODE;
 }
 
 /**
@@ -248,7 +259,7 @@ export function defaultModeOf(value) {
  */
 export function sessionModeOf(value, sessionId) {
   const stored = typeof sessionId === "string" ? value?.sessions?.[sessionId] : undefined;
-  return MODES.includes(stored) ? stored : defaultModeOf(value);
+  return MODES.includes(stored) ? normalizeApprovalMode(stored) : defaultModeOf(value);
 }
 
 /**
@@ -868,6 +879,8 @@ export function apply(ctx, config) {
     : null;
   const declaredReviewerProvider = typeof initial[REVIEWER_PROVIDER_FIELD] === "string" ? initial[REVIEWER_PROVIDER_FIELD].trim() : "";
   const declaredReviewerModel = typeof initial[REVIEWER_MODEL_FIELD] === "string" ? initial[REVIEWER_MODEL_FIELD].trim() : "";
+  const timeoutConfig = initial[MANUAL_TIMEOUT_FIELD];
+  const liveTimeout = timeoutConfig !== null && typeof timeoutConfig === "object" && typeof timeoutConfig.get === "function" ? timeoutConfig : null;
 
   /** The settings service of DSH <= 0.1.6 (namespace document). */
   let legacySettings = null;
@@ -932,16 +945,26 @@ export function apply(ctx, config) {
       try {
         const stored = legacySettings.get(NS);
         const explicit = stored?.defaultMode ?? stored?.mode;
-        if (MODES.includes(explicit)) return explicit;
+        if (MODES.includes(explicit)) return normalizeApprovalMode(explicit);
       } catch (err) {
         console.error("[dsh-approval-mode] reading the legacy settings namespace failed:", err);
       }
     }
     if (liveDefault !== null) {
       const value = liveDefault.get();
-      return MODES.includes(value) ? value : DEFAULT_MODE;
+      return MODES.includes(value) ? normalizeApprovalMode(value) : DEFAULT_MODE;
     }
-    return declaredDefault ?? DEFAULT_MODE;
+    return normalizeApprovalMode(declaredDefault ?? DEFAULT_MODE);
+  }
+
+  function readManualTimeout() {
+    let value;
+    try {
+      value = legacySettings !== null ? legacySettings.get(NS)?.[MANUAL_TIMEOUT_FIELD] : liveTimeout !== null ? liveTimeout.get() : timeoutConfig;
+    } catch (err) {
+      console.error("[dsh-approval-mode] reading manual approval timeout failed:", err);
+    }
+    return Number.isInteger(value) && value >= 0 && value <= MAX_MANUAL_TIMEOUT_SECONDS ? value : DEFAULT_MANUAL_TIMEOUT_SECONDS;
   }
 
   function readReviewerOverride() {
@@ -1443,9 +1466,9 @@ export function apply(ctx, config) {
   ctx.on("tools/pre-execute", async (exec, next) => {
     const sessionId = sessionIdOf(exec?.agent);
     const stored = sessionModes.get(sessionId);
-    const mode = MODES.includes(stored) ? stored : readDefault();
+    const mode = MODES.includes(stored) ? normalizeApprovalMode(stored) : readDefault();
     const downstream = await next();
-    if ((mode !== LLM_AUTO && mode !== LLM_AUTO_FALLBACK) || downstream?.kind === "deny" || downstream?.kind === "cancel") return downstream;
+    if (mode !== LLM_AUTO_FALLBACK || downstream?.kind === "deny" || downstream?.kind === "cancel") return downstream;
 
     const sandboxEscalation = requestsWiderSandbox(exec);
     const internalApproval = requestsInternalAiApproval(exec);
@@ -1472,16 +1495,44 @@ export function apply(ctx, config) {
         reason: "The referenced script is too large or complex for bounded safety inspection. Simplify or split it into a smaller script, then retry the command."
       };
     }
-    if (mode === LLM_AUTO_FALLBACK) {
-      console.log(`[dsh-approval-mode] AI did not approve ${exec?.name ?? "(unknown tool)"}; handing the request to manual approval`);
-      return downstream;
-    }
-    console.log(`[dsh-approval-mode] AI review rejected ${exec?.name ?? "(unknown tool)"}; denying the call`);
-    const reason = review.category === "script-inspection"
-      ? "The referenced script could not be fully inspected. Use a literal workspace-local path and a simpler script, then retry the command."
-      : "Approval policy denied this tool call.";
-    return { kind: "deny", reason };
+    console.log(`[dsh-approval-mode] AI did not approve ${exec?.name ?? "(unknown tool)"}; handing the request to manual approval`);
+    return downstream;
   }, { prepend: true });
+
+  // The Host waterfall borrows a readonly request and next() cannot replace its
+  // signal. A nested approval request gives the UI its own cancellable signal;
+  // identity-tracking prevents this listener from re-wrapping that request.
+  const timeoutDelegations = new WeakSet();
+  async function delegateManualWithTimeout(req, next) {
+    const seconds = readManualTimeout();
+    if (seconds === 0) return next();
+    if (req?.signal?.aborted) return "cancelled";
+    const approval = ctx.get("approval");
+    if (!approval || typeof approval.request !== "function") return "unavailable";
+    const controller = new AbortController();
+    let expired = false;
+    const parent = req?.signal;
+    const onAbort = () => controller.abort(parent.reason);
+    if (parent) parent.addEventListener("abort", onAbort, { once: true });
+    if (parent?.aborted) onAbort();
+    const timer = setTimeout(() => { expired = true; controller.abort(new Error("manual approval timeout")); }, seconds * 1000);
+    const inner = { ...req, signal: controller.signal };
+    timeoutDelegations.add(inner);
+    try {
+      const outcome = await approval.request(inner);
+      if (parent?.aborted) return "cancelled";
+      return expired ? "rejected" : outcome;
+    } catch (err) {
+      if (parent?.aborted) return "cancelled";
+      if (expired) return "rejected";
+      console.error("[dsh-approval-mode] manual approval delegation failed:", err);
+      return "unavailable";
+    } finally {
+      clearTimeout(timer);
+      if (parent) parent.removeEventListener("abort", onAbort);
+      timeoutDelegations.delete(inner);
+    }
+  }
 
   /**
    * Front-of-chain approval answerer (prepend). DSH's GUI answerer
@@ -1493,15 +1544,16 @@ export function apply(ctx, config) {
    * another still asks.
    */
   ctx.on("approval/request", async (req, next) => {
+    if (timeoutDelegations.has(req)) return next();
     try {
       const sessionId = sessionIdOf(req?.agent);
       const stored = sessionModes.get(sessionId);
       // Mirrors sessionModeOf({ defaultMode, sessions }, sessionId) without
       // copying the whole map on every request; the store holds valid modes only.
-      const mode = MODES.includes(stored) ? stored : readDefault();
+      const mode = MODES.includes(stored) ? normalizeApprovalMode(stored) : readDefault();
       const tool = req && req.toolName ? req.toolName : "(unknown tool)";
       const at = sessionId ? ` @ ${sessionId}` : "";
-      if (mode === LLM_AUTO || mode === LLM_AUTO_FALLBACK) {
+      if (mode === LLM_AUTO_FALLBACK) {
         const escalationApproval = isEscalationRequest(req) ? consumeAiApproval(req, sessionId) : null;
         if (escalationApproval) {
           const requestedSandboxMode = /^escalate sandbox to ([^:]+):/i.exec(String(req?.reason ?? ""))?.[1] ?? null;
@@ -1518,27 +1570,17 @@ export function apply(ctx, config) {
           console.log(`[dsh-approval-mode] AI approved sandbox escalation for ${tool}${at}`);
           return "allowed-once";
         }
-        if (mode === LLM_AUTO_FALLBACK) {
-          console.log(`[dsh-approval-mode] AI approval missing or denied for ${tool}${at}; delegating to manual approval`);
-          let outcome;
-          try {
-            outcome = await next();
-          } catch (err) {
-            console.error("[dsh-approval-mode] manual fallback approval failed:", err);
-            outcome = "unavailable";
-          }
-          appendAiHistory({
-            kind: "manual-fallback",
-            decision: outcome === "allowed-once" ? "approved" : outcome === "rejected" ? "denied" : "unavailable",
-            sessionId,
-            callId: typeof req?.callId === "string" ? req.callId : null,
-            toolName: tool,
-            reason: typeof req?.reason === "string" ? req.reason : ""
-          });
-          return outcome;
-        }
-        console.log(`[dsh-approval-mode] AI approval missing or denied for ${tool}${at}; rejecting`);
-        return "rejected";
+        console.log(`[dsh-approval-mode] AI approval missing or denied for ${tool}${at}; delegating to manual approval`);
+        const outcome = await delegateManualWithTimeout(req, next);
+        appendAiHistory({
+          kind: "manual-fallback",
+          decision: outcome === "allowed-once" ? "approved" : outcome === "rejected" ? "denied" : "unavailable",
+          sessionId,
+          callId: typeof req?.callId === "string" ? req.callId : null,
+          toolName: tool,
+          reason: typeof req?.reason === "string" ? req.reason : ""
+        });
+        return outcome;
       }
       if (mode === BYPASS) {
         console.log(`[dsh-approval-mode] bypass: auto-approved ${tool}${at}`);
@@ -1549,15 +1591,16 @@ export function apply(ctx, config) {
         // one approval that widens the fence rather than passing through it.
         if (isEscalationRequest(req)) {
           console.log(`[dsh-approval-mode] bypass (except escalations): handing ${tool}${at} to the user`);
-          return next();
+          return delegateManualWithTimeout(req, next);
         }
         console.log(`[dsh-approval-mode] bypass (except escalations): auto-approved ${tool}${at}`);
         return "allowed-once";
       }
     } catch (err) {
       console.error("[dsh-approval-mode] answerer error:", err);
+      return "unavailable";
     }
-    return next();
+    return delegateManualWithTimeout(req, next);
   }, true);
 
   /**

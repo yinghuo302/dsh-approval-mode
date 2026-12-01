@@ -87,6 +87,16 @@ function string() {
   };
   return self;
 }
+function number() {
+  const self = node("number");
+  self.resolve = (value) => {
+    if (typeof value !== "number") throw new Error("expected number");
+    return value;
+  };
+  self.min = () => self;
+  self.max = () => self;
+  return self;
+}
 function union(list) {
   const self = node("union");
   self.resolve = (value) => {
@@ -119,7 +129,7 @@ function object(shape) {
   };
   return self;
 }
-export default { object, union, dict, string };
+export default { object, union, dict, string, number };
 `;
 
 const STUBS = new Map([
@@ -217,6 +227,7 @@ function boot(options = {}) {
   const subscriptions = [];
   const agents = [];
   const configUpdates = [];
+  let pendingManualNext = async () => "unavailable";
   let section = options.section ?? {};
   const live = options.config ?? (generation === "forms" ? liveRef("ask") : undefined);
 
@@ -287,6 +298,7 @@ function boot(options = {}) {
     },
     get(name) {
       if (name === "llm") return options.llm;
+      if (name === "approval") return options.approval ?? { request: (request) => (listeners.get("approval/request") ?? [])[0](request, pendingManualNext) };
       if (name === "agentDefaultModel") return options.agentDefaultModel;
       if (name === "sandboxPolicy") return options.sandboxPolicy;
       if (name === "fs") return options.fs;
@@ -314,7 +326,8 @@ function boot(options = {}) {
   const pluginConfig = {
     ...(live === undefined ? {} : { [host.DEFAULT_MODE_FIELD]: live }),
     ...(options.reviewerProvider === undefined ? {} : { [host.REVIEWER_PROVIDER_FIELD]: options.reviewerProvider }),
-    ...(options.reviewerModel === undefined ? {} : { [host.REVIEWER_MODEL_FIELD]: options.reviewerModel })
+    ...(options.reviewerModel === undefined ? {} : { [host.REVIEWER_MODEL_FIELD]: options.reviewerModel }),
+    ...(options.manualTimeout === undefined ? {} : { [host.MANUAL_TIMEOUT_FIELD]: options.manualTimeout })
   };
   host.apply(ctx, Object.keys(pluginConfig).length === 0 ? undefined : pluginConfig);
 
@@ -338,10 +351,11 @@ function boot(options = {}) {
       let delegated = false;
       const handler = (listeners.get("approval/request") ?? [])[0];
       if (handler === undefined) throw new Error("no approval/request answerer registered");
-      const outcome = await handler(request, async () => {
+      pendingManualNext = async () => {
         delegated = true;
         return "unavailable";
-      });
+      };
+      const outcome = await handler(request, pendingManualNext);
       return { outcome, delegated };
     },
     /** Exercise one tools/pre-execute call and its downstream decision. */
@@ -460,6 +474,35 @@ console.log("dsh-approval-mode: host contract");
   check(field?.fallback() === "ask", "the config field defaults to ask");
   check(providerField?.isVolatile === true && modelField?.isVolatile === true, "reviewer provider and model are live configurable fields");
   check(providerField?.fallback() === "" && modelField?.fallback() === "", "empty reviewer fields inherit the current default selection");
+  check(host.Config?.shape?.[host.MANUAL_TIMEOUT_FIELD]?.fallback() === 60 && host.Config?.shape?.[host.MANUAL_TIMEOUT_FIELD]?.isVolatile, "manual timeout defaults to 60 seconds and supports live updates");
+  check(host.normalizeApprovalMode("llm-auto") === "llm-auto-fallback", "the old fail-closed AI mode migrates to the unified AI mode");
+}
+
+// Timed manual approvals withdraw the inner signal and reject in all applicable modes.
+{
+  const modes = ["ask", "bypass-except-escalation", "llm-auto"];
+  const outcomes = await Promise.all(modes.map(async (mode) => {
+    let aborted = false;
+    const ui = boot({
+      generation: "forms", config: liveRef(mode), manualTimeout: liveRef(1),
+      approval: { request: (req) => new Promise((resolve) => req.signal.addEventListener("abort", () => { aborted = true; resolve("cancelled"); }, { once: true })) }
+    });
+    const result = await ui.ask(mode === "bypass-except-escalation" ? escalation("timed") : ordinary("timed"));
+    return { mode, result, aborted };
+  }));
+  check(outcomes.every(({ result, aborted }) => result.outcome === "rejected" && aborted), "manual approval timeout aborts the presented request and rejects for default, tool-auto, and AI modes");
+  const late = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(1), approval: { request: (req) => new Promise((resolve) => req.signal.addEventListener("abort", () => resolve("allowed-once"), { once: true })) } });
+  check((await late.ask(ordinary("late"))).outcome === "rejected", "a late approval cannot override an expired timeout");
+  const never = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(0), approval: { request() { throw new Error("must not wrap an infinite wait"); } } });
+  check((await never.ask(ordinary("never"))).delegated, "zero timeout leaves manual approval pending without a timeout wrapper");
+  const allowed = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(1), approval: { request: async () => "allowed-once" } });
+  check((await allowed.ask(ordinary("allowed"))).outcome === "allowed-once", "a manual approval before the deadline is honored");
+  let presentedSignal;
+  const parent = new AbortController();
+  const ui = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(1), approval: { request: (req) => new Promise((resolve) => { presentedSignal = req.signal; req.signal.addEventListener("abort", () => resolve("cancelled"), { once: true }); }) } });
+  const pending = ui.ask({ ...ordinary("cancel"), signal: parent.signal });
+  parent.abort();
+  check((await pending).outcome === "cancelled" && presentedSignal.aborted, "parent cancellation propagates without being mistaken for timeout rejection");
 }
 
 // 1a: history sanitization removes credentials and bounds model/tool payloads.
@@ -570,15 +613,14 @@ console.log("dsh-approval-mode: host contract");
   const formClear = await ui.request({ method: "POST", url: host.AI_HISTORY_ROUTE_PATH, body: '{"action":"clear-all"}', headers: { origin: "http://127.0.0.1:43120", "content-type": "text/plain" } });
   check(formClear.status === 403, "cleanup rejects simple cross-site form-compatible requests");
   const unreviewed = await ui.ask(ordinary("s"));
-  check(unreviewed.outcome === "rejected" && !unreviewed.delegated, "an unreviewed approval request in AI mode is rejected rather than delegated");
+  check(unreviewed.delegated, "an unreviewed approval request in unified AI mode delegates to manual approval");
 
   decision = '{"decision":"deny","reason":"not safe"}';
   const denied = await ui.preExecute(exec, { kind: "ask", reason: "native approval required" });
-  check(denied.kind === "deny", "an AI denial directly rejects a call DSH would otherwise ask about");
-  check(denied.reason === "Approval policy denied this tool call." && !/AI|not safe/i.test(denied.reason), "the tool-facing denial hides the reviewer identity and private rationale");
+  check(denied.kind === "ask" && denied.reason === "native approval required", "an AI denial delegates to the original manual approval without exposing the review reason");
   decision = "not-json";
   const malformed = await ui.preExecute(exec, { kind: "ask", reason: "native approval required" });
-  check(malformed.kind === "deny" && !/AI|review/i.test(malformed.reason), "malformed reviewer output fails closed without revealing the reviewer to the session");
+  check(malformed.kind === "ask" && malformed.reason === "native approval required", "malformed reviewer output falls back to manual approval without exposing the reviewer");
 
   decision = '{"decision":"approve"}';
   const escalatedExec = {
@@ -598,7 +640,7 @@ console.log("dsh-approval-mode: host contract");
   const escalationHistory = await ui.request({ url: host.AI_HISTORY_ROUTE_PATH + "?session=s" });
   check(escalationHistory.body.entries.some((entry) => entry.kind === "sandbox-escalation" && entry.decision === "approved"), "the AI-granted full-access request appears in history");
   const repeatedFullAccess = await ui.ask(fullAccessApproval);
-  check(repeatedFullAccess.outcome === "rejected" && !repeatedFullAccess.delegated, "the full-access grant is one-shot and not delegated to a human");
+  check(repeatedFullAccess.delegated && repeatedFullAccess.outcome !== "allowed-once", "the full-access grant is one-shot and subsequent requests go to manual approval");
 
   const listCall = {
     ...exec,
@@ -638,7 +680,7 @@ console.log("dsh-approval-mode: host contract");
   await ui.preExecute(completedExec, { kind: "allow" });
   ui.emit("tools/result", completedExec, { isError: false });
   const expiredGrant = await ui.ask({ ...escalation("s"), toolName: "bash", callId: "call-completed" });
-  check(expiredGrant.outcome === "rejected" && !expiredGrant.delegated, "tools/result clears the one-shot AI grant and unmatched escalation is rejected");
+  check(expiredGrant.delegated && expiredGrant.outcome !== "allowed-once", "tools/result clears the one-shot AI grant and unmatched escalation goes to manual approval");
   const cleared = await ui.request({ method: "POST", url: host.AI_HISTORY_ROUTE_PATH, body: '{"action":"clear-all"}', headers: { origin: "http://127.0.0.1:43120", "content-type": "application/json", "x-dsh-approval-action": "clear-history" } });
   const afterClear = await ui.request({ url: host.AI_HISTORY_ROUTE_PATH });
   check(cleared.status === 200 && afterClear.body.total === 0 && afterClear.body.storageBytes === 0, "confirmed same-origin cleanup removes all history and reports zero bytes");
@@ -823,7 +865,7 @@ console.log("dsh-approval-mode: host contract");
     llm: { async *stream(options) { outsideCalls.push(options); yield { type: "text-delta", index: 0, text: '{"decision":"approve"}' }; yield { type: "finish", reason: { kind: "stop" } }; } }
   });
   const outside = await outsideUi.preExecute({ ...exec, callId: "outside-script", arguments: { command: "bash /etc/cleanup.sh", workdir: workspace, sandbox_permissions: "danger-full-access" } }, { kind: "allow" });
-  check(outside.kind === "deny" && outsideCalls.length === 0, "scripts outside the effective workspace are not read and fail-closed AI does not approve them");
+  check(outside.kind === "allow" && outsideCalls.length === 0, "scripts outside the effective workspace are not read and the internal approval remains manual");
 
   const oversizedCalls = [];
   const oversizedUi = boot({
@@ -858,8 +900,7 @@ console.log("dsh-approval-mode: host contract");
     arguments: { command: "true" },
     signal: new AbortController().signal
   }, { kind: "ask" });
-  check(unavailable.kind === "deny", "fail-closed AI mode directly rejects instead of requesting human approval");
-  check(unavailable.reason === "Approval policy denied this tool call.", "review unavailability is exposed only as a neutral policy denial");
+  check(unavailable.kind === "ask", "legacy fail-closed AI mode migrates to unified manual fallback when review is unavailable");
 }
 {
   const ui = boot({ generation: "forms", config: liveRef("llm-auto-fallback") });
@@ -1084,7 +1125,7 @@ console.log("dsh-approval-mode: host contract");
   const defaultWrite = await ui.request({ method: "POST", body: JSON.stringify({ mode: "bypass" }) });
   check(sessionWrite.status === 200 && defaultWrite.status === 200, "session and default mode changes still persist");
   check(injected.length === 0, "mode changes never call Agent.inject or enter session context");
-  check((await ui.request({ url: host.ROUTE_PATH + "?session=one" })).body.mode === "llm-auto", "the UI can read mode state without a session message");
+  check((await ui.request({ url: host.ROUTE_PATH + "?session=one" })).body.mode === "llm-auto-fallback", "the UI reads legacy AI mode as unified mode without a session message");
 }
 
 // 15: the store's home resolution.
