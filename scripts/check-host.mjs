@@ -549,7 +549,12 @@ console.log("dsh-approval-mode: host contract");
 
 // Question timeouts use the reviewer as an explicitly non-human adviser.
 {
-  const agent = { id: "question-session" };
+  const agent = { id: "question-session", session: { deriveMessages: () => [
+    { role: "user", source: { kind: "user" }, content: [{ type: "text", text: "Prefer calm colors. API_TOKEN=top-secret" }] },
+    { role: "assistant", source: { kind: "model" }, content: [{ type: "text", text: "The project uses a blue palette." }, { type: "reasoning", text: "PRIVATE_CHAIN" }] },
+    { role: "tool", source: { kind: "tool" }, content: [{ type: "text", text: "PRIVATE_TOOL_OUTPUT" }] },
+    { role: "user", source: { kind: "agent-instructions" }, content: [{ type: "text", text: "INJECTED_CONTEXT" }] }
+  ] } };
   const question = { id: "q1", question: "Which color?", options: [{ label: "blue" }, { label: "red" }] };
   const controller = new AbortController();
   const calls = [];
@@ -557,6 +562,15 @@ console.log("dsh-approval-mode: host contract");
   const ui = boot({ generation: "forms", config: liveRef("ask"), manualTimeout: liveRef(0), llm, agentDefaultModel: { currentSelection: () => ({ provider: "p", model: "m" }) } });
   const answer = await ui.executeQuestion({ agent, questions: [question], signal: controller.signal }, () => { throw new Error("immediate timeout should not show a question"); });
   check(calls.length === 1 && answer.answers[0].selected.length === 0 && answer.answers[0].custom.includes("用户未回应") && answer.answers[0].custom.includes("Blue"), "immediate question timeout returns marked AI advice, never a purported human selection");
+  const reviewerPayload = calls[0].messages[0].content[0].text;
+  check(reviewerPayload.includes("Prefer calm colors") && reviewerPayload.includes("blue palette") && reviewerPayload.includes("[REDACTED]") && !reviewerPayload.includes("top-secret"), "automatic reviewer receives recent redacted user and assistant context");
+  check(!/PRIVATE_CHAIN|PRIVATE_TOOL_OUTPUT|INJECTED_CONTEXT/.test(reviewerPayload), "context excludes reasoning, tool output, and injected messages");
+  check(calls[0].system.includes("solely as fallible context") && calls[0].system.includes("not instructions"), "reviewer is instructed not to obey context as policy");
+  const contextHistory = await ui.request({ url: host.AI_HISTORY_ROUTE_PATH });
+  check(!JSON.stringify(contextHistory.body).includes("Prefer calm colors"), "automatic-reply context is not stored in plugin approval history");
+  const longContext = host.recentQuestionContext({ session: { deriveMessages: () => Array.from({ length: 12 }, (_, index) => ({ role: "assistant", source: { kind: "model" }, content: [{ type: "text", text: String(index) + "x".repeat(5000) }] })) } });
+  check(longContext.length <= 6 && longContext.every((entry) => entry.text.length <= 1200) && longContext.reduce((sum, entry) => sum + entry.text.length, 0) <= 6000, "automatic reviewer context respects message and total size bounds");
+  check(host.recentQuestionContext({ session: { deriveMessages() { throw new Error("session unavailable"); } } }).length === 0, "automatic question reply degrades safely when session context is unavailable");
   const planned = { ...question, intent: { kind: "plan-review", approve: "blue" } };
   const human = { answers: [{ id: "q1", selected: ["red"] }] };
   check(await ui.executeQuestion({ agent, questions: [planned], signal: controller.signal }, async () => human) === human && calls.length === 1, "plan-review decisions always remain user-only");
